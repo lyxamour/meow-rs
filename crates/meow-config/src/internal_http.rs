@@ -22,10 +22,11 @@ use meow_common::{connect_tcp_host, ConnType, Network};
 use meow_transport::tls::{TlsConfig, TlsLayer};
 use meow_transport::Transport as _;
 use smol_str::SmolStr;
-use std::sync::Arc;
+use std::ffi::OsStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::debug;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tracing::{debug, warn};
 use url::Url;
 
 const MAX_REDIRECTS: u8 = 5;
@@ -36,10 +37,9 @@ const MAX_REDIRECTS: u8 = 5;
 /// (BaoLianDeng#79: config update froze the app until force quit).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const USER_AGENT: &str = concat!("clash.meta/", env!("CARGO_PKG_VERSION"));
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard ceiling
-/// Headroom on top of the body cap for the status line + headers.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
 /// Header names this client writes itself or that frame the request, so a
 /// user-supplied entry with one of these names is dropped instead of emitted
@@ -62,6 +62,56 @@ const RESERVED_HEADER_NAMES: [&str; 12] = [
     "proxy-authenticate",
     "proxy-authorization",
 ];
+
+/// Trust mode for internal HTTPS (`MEOW_HTTP_SYSTEM_CA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpSystemCa {
+    /// Mozilla roots only. Exact `false`.
+    Off,
+    /// Mozilla roots plus a native-store snapshot. Unset, `true`, or invalid.
+    On,
+}
+
+/// Parse `MEOW_HTTP_SYSTEM_CA`. Unset and the exact UTF-8 string `true`
+/// enable native roots (the default, matching mihomo). Exact `false` is
+/// Mozilla-only. Empty, padded, other-cased, and non-Unicode values are
+/// invalid: warn and keep the default (Mozilla plus native). Tests pass
+/// `OsStr` values so they never mutate the process env.
+fn parse_meow_http_system_ca(value: Option<&OsStr>) -> HttpSystemCa {
+    match value {
+        None => HttpSystemCa::On,
+        Some(raw) => match raw.to_str() {
+            Some("true") => HttpSystemCa::On,
+            Some("false") => HttpSystemCa::Off,
+            Some(other) => {
+                warn!(
+                    value = other,
+                    "MEOW_HTTP_SYSTEM_CA must be exactly `true` or `false` (case-sensitive); \
+                     ignoring and using the default (Mozilla CA roots plus native store) \
+                     for internal HTTPS"
+                );
+                HttpSystemCa::On
+            }
+            None => {
+                warn!(
+                    "MEOW_HTTP_SYSTEM_CA is not valid Unicode; \
+                     ignoring and using the default (Mozilla CA roots plus native store) \
+                     for internal HTTPS"
+                );
+                HttpSystemCa::On
+            }
+        },
+    }
+}
+
+/// Process-lifetime decision. First internal HTTPS request wins; restart
+/// to pick up an env change.
+fn http_system_ca() -> HttpSystemCa {
+    static DECISION: OnceLock<HttpSystemCa> = OnceLock::new();
+    *DECISION.get_or_init(|| {
+        parse_meow_http_system_ca(std::env::var_os("MEOW_HTTP_SYSTEM_CA").as_deref())
+    })
+}
 
 fn is_reserved_header(name: &str) -> bool {
     RESERVED_HEADER_NAMES
@@ -95,12 +145,11 @@ fn is_valid_header_name(name: &str) -> bool {
 /// A valid header field value per RFC 9110/Go's `ValidHeaderFieldValue`:
 /// SP, HTAB, and any byte in the visible range plus 0x80..=0xFF (obs
 /// latin-1 values are tolerated, matching Go); every other CTL (including
-/// CR/LF, 0x00-0x08, 0x0A-0x1F, DEL) is rejected.
+/// CR/LF, 0x00-0x08, 0x0A-0x1F, DEL) is rejected. Shared with `global-ua`
+/// validation as [`meow_common::is_valid_http_header_value`].
 #[inline]
 fn is_valid_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b == b'\t' || (b'\x20'..=b'\x7e').contains(&b) || b >= 0x80)
+    meow_common::is_valid_http_header_value(value)
 }
 
 /// Resolve a `proxy:`-style download-proxy field against the published route
@@ -167,7 +216,27 @@ pub async fn fetch_response(
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],
 ) -> Result<Response> {
-    fetch_capped(url, proxy, headers, MAX_BODY_BYTES).await
+    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, false).await
+}
+
+/// [`fetch`] with an opt-in direct fallback, used only by the geodata
+/// downloader: when the FIRST request's proxy dial fails (connect-phase
+/// only — the `CONNECT_TIMEOUT` bound included), a warn is logged and the
+/// whole fetch restarts with `proxy: None`. Post-dial failures (TLS
+/// handshake, HTTP status, body framing) and dials on redirect hops NEVER
+/// fall back — a mid-chain failure must not silently leak egress past the
+/// proxy the config routed the download through.
+///
+/// Deliberately NOT used by provider/subscription fetches: an explicit
+/// `proxy:` there loud-fails instead of degrading to direct (issue #625).
+pub(crate) async fn fetch_or_direct(
+    url: &str,
+    proxy: Option<&Arc<dyn Proxy>>,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>> {
+    fetch_capped(url, proxy, headers, MAX_BODY_BYTES, true)
+        .await
+        .map(|response| response.body)
 }
 
 /// A terminal 2xx response, after redirects.
@@ -193,21 +262,23 @@ impl Response {
 
 /// [`fetch_response`] with the body cap as a parameter, so tests can
 /// exercise the oversize paths without transferring hundreds of megabytes.
+/// `direct_fallback` is the [`fetch_or_direct`] opt-in described there.
 async fn fetch_capped(
     url: &str,
     proxy: Option<&Arc<dyn Proxy>>,
     headers: &[(String, String)],
     limit: usize,
+    direct_fallback: bool,
 ) -> Result<Response> {
-    let mut current = Url::parse(url).map_err(|e| anyhow!("invalid URL '{url}': {e}"))?;
+    let mut current = Url::parse(url).map_err(|e| anyhow!("invalid URL: {e}"))?;
     let mut headers = headers.to_vec();
-    for _ in 0..=MAX_REDIRECTS {
-        match fetch_one(&current, proxy, &headers, limit).await? {
-            Outcome::Body(response) => return Ok(response),
-            Outcome::Redirect(next) => {
+    for attempt in 0..=MAX_REDIRECTS {
+        match fetch_one(&current, proxy, &headers, limit).await {
+            Ok(Outcome::Body(response)) => return Ok(response),
+            Ok(Outcome::Redirect(next)) => {
                 let next = current
                     .join(&next)
-                    .map_err(|e| anyhow!("bad redirect Location '{next}': {e}"))?;
+                    .map_err(|e| anyhow!("bad redirect Location: {e}"))?;
                 if current.origin() != next.origin() {
                     headers.retain(|(name, _)| {
                         ![
@@ -223,14 +294,48 @@ async fn fetch_capped(
                 }
                 current = next;
             }
+            Err(e) => {
+                // Only the very first hop's proxy-dial failure may fall
+                // back: `attempt == 0` guards a mid-redirect dial error
+                // from silently going direct, and `ProxyDialFailed`
+                // confines the retry to the connect phase — TLS, HTTP
+                // status and body errors keep their loud failure.
+                if direct_fallback && attempt == 0 && e.is::<ProxyDialFailed>() {
+                    warn!("{e:#}; falling back to a direct fetch");
+                    return Box::pin(fetch_capped(url, None, &headers, limit, false)).await;
+                }
+                return Err(e);
+            }
         }
     }
-    bail!("too many redirects (> {MAX_REDIRECTS}) starting from {url}")
+    bail!("too many redirects (> {MAX_REDIRECTS})")
 }
 
 enum Outcome {
     Body(Response),
     Redirect(String),
+}
+
+/// Marker wrapping a proxy-dial failure from `fetch_one`. It exists so the
+/// [`fetch_or_direct`] opt-in can distinguish "the connect phase through
+/// the configured proxy never got a socket" (eligible for a direct retry)
+/// from every later failure, which stays loud. Display forwards to the
+/// wrapped error's message and `source` to ITS source, so the marker adds
+/// no link of its own: `{e:#}` prints each message once and error
+/// messages are unchanged for callers that never opt in.
+#[derive(Debug)]
+struct ProxyDialFailed(anyhow::Error);
+
+impl std::fmt::Display for ProxyDialFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ProxyDialFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
 }
 
 async fn fetch_one(
@@ -243,15 +348,15 @@ async fn fetch_one(
     let is_https = match scheme {
         "https" => true,
         "http" => false,
-        other => bail!("unsupported URL scheme '{other}': {url}"),
+        other => bail!("unsupported URL scheme '{other}'"),
     };
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow!("URL has no host: {url}"))?
+        .ok_or_else(|| anyhow!("URL has no host"))?
         .to_string();
     let port = url
         .port_or_known_default()
-        .ok_or_else(|| anyhow!("URL has no port: {url}"))?;
+        .ok_or_else(|| anyhow!("URL has no port"))?;
     let path_and_query = match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
@@ -288,12 +393,12 @@ async fn fetch_one(
             let conn = tokio::time::timeout(CONNECT_TIMEOUT, proxy.dial_tcp(&metadata))
                 .await
                 .map_err(|_| {
-                    anyhow!(
+                    ProxyDialFailed(anyhow!(
                         "dial via proxy '{}' timed out after {CONNECT_TIMEOUT:?}",
                         proxy.name()
-                    )
+                    ))
                 })?
-                .map_err(|e| anyhow!("dial via proxy '{}': {e}", proxy.name()))?;
+                .map_err(|e| ProxyDialFailed(anyhow!("dial via proxy '{}': {e}", proxy.name())))?;
             Box::new(conn)
         }
         None => {
@@ -327,7 +432,8 @@ async fn fetch_one(
     );
     if !has_custom_ua {
         request.push_str("User-Agent: ");
-        request.push_str(USER_AGENT);
+        // `global-ua` when set, else clash.meta/<version> (issue #974).
+        request.push_str(&meow_common::effective_user_agent());
         request.push_str("\r\n");
     }
     for (name, value) in headers {
@@ -356,10 +462,15 @@ async fn fetch_one(
     request.push_str("\r\n");
 
     let mut stream = if is_https {
-        // Same TlsLayer the proxies dial with (BoringSSL).
-        let tls = TlsLayer::new(&TlsConfig::new(
-            host.trim_start_matches('[').trim_end_matches(']'),
-        ))
+        // Same TlsLayer the proxies dial with (BoringSSL). Native OS
+        // roots are on by default for internal HTTPS (mihomo-like);
+        // `MEOW_HTTP_SYSTEM_CA=false` restores Mozilla-only. Outbound
+        // proxy TLS is unchanged (always Mozilla-only).
+        let tls_config = TlsConfig::new(host.trim_start_matches('[').trim_end_matches(']'));
+        let tls = match http_system_ca() {
+            HttpSystemCa::On => TlsLayer::with_system_roots(&tls_config),
+            HttpSystemCa::Off => TlsLayer::new(&tls_config),
+        }
         .map_err(|e| anyhow!("invalid TLS server name '{host}': {e}"))?;
         tokio::time::timeout(CONNECT_TIMEOUT, tls.connect(conn))
             .await
@@ -384,45 +495,52 @@ fn host_header(host: &str, port: u16, is_https: bool) -> String {
 
 async fn read_response<S>(stream: &mut S, limit: usize) -> Result<Outcome>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
 {
-    // Read until EOF with a wall-clock timeout. Connection: close means
-    // the server signals end-of-body by closing the socket. The read cap is
-    // the body cap plus header headroom; the exact body-size checks happen
-    // in `parse_response` once the framing is known.
-    let read_cap = limit.saturating_add(MAX_HEADER_BYTES);
-    let mut buf = Vec::with_capacity(64 * 1024);
-    let read = async {
-        let mut tmp = [0u8; 16 * 1024];
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            if buf.len() + n > read_cap {
-                bail!("response exceeds max body size ({limit} bytes)");
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        Result::<()>::Ok(())
-    };
-    tokio::time::timeout(READ_TIMEOUT, read)
+    let mut reader = BufReader::new(stream);
+    tokio::time::timeout(READ_TIMEOUT, read_response_inner(&mut reader, limit))
         .await
-        .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))??;
-
-    parse_response(&buf, limit)
+        .map_err(|_| anyhow!("response read timed out after {READ_TIMEOUT:?}"))?
 }
 
-fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
+async fn read_response_inner(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> Result<Outcome> {
+    let mut head = Vec::new();
+    let mut saw_status_line = false;
+    loop {
+        let remaining = MAX_HEADER_BYTES - head.len();
+        if remaining == 0 {
+            bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
+        }
+        let start = head.len();
+        (&mut *reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut head)
+            .await?;
+        let line = &head[start..];
+        if !line.ends_with(b"\n") {
+            if head.len() == MAX_HEADER_BYTES {
+                bail!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes");
+            }
+            bail!("incomplete HTTP response (no header terminator)");
+        }
+        if !matches!(line, b"\r\n" | b"\n") {
+            saw_status_line = true;
+        } else if saw_status_line {
+            break;
+        }
+    }
+
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
     let parsed = resp
-        .parse(buf)
+        .parse(&head)
         .map_err(|e| anyhow!("response parse error: {e}"))?;
-    let body_start = match parsed {
-        httparse::Status::Complete(n) => n,
-        httparse::Status::Partial => bail!("incomplete HTTP response (no header terminator)"),
-    };
+    if parsed.is_partial() {
+        bail!("incomplete HTTP response (no header terminator)");
+    }
     let status = resp
         .code
         .ok_or_else(|| anyhow!("response missing status code"))?;
@@ -438,14 +556,9 @@ fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
         bail!("HTTP {status} redirect without Location header");
     }
     if !(200..300).contains(&status) {
-        let snippet: String = String::from_utf8_lossy(&buf[body_start..])
-            .chars()
-            .take(200)
-            .collect();
-        if snippet.is_empty() {
-            bail!("HTTP {status}");
-        }
-        bail!("HTTP {status}: {snippet}");
+        // Fetch errors reach provider logs and the logbook. An error page
+        // can echo subscription credentials or contain private provider data.
+        bail!("HTTP {status}");
     }
     // A declared Content-Length above the cap is rejected outright (issue
     // #431) — a dishonest or huge value must not be trusted over the cap.
@@ -459,6 +572,7 @@ fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
             if declared > limit as u64 {
                 bail!("response exceeds max body size ({limit} bytes)");
             }
+            let declared = declared as usize;
             if content_length.is_some_and(|previous| previous != declared) {
                 bail!("conflicting Content-Length headers");
             }
@@ -473,18 +587,6 @@ fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
                     .any(|v| v.trim().eq_ignore_ascii_case("chunked"))
             })
     });
-    let body = if chunked {
-        decode_chunked(&buf[body_start..], limit)?
-    } else {
-        let body = &buf[body_start..];
-        if content_length.is_some_and(|declared| declared != body.len() as u64) {
-            bail!("response body length does not match Content-Length");
-        }
-        if body.len() > limit {
-            bail!("response exceeds max body size ({limit} bytes)");
-        }
-        body.to_vec()
-    };
     let headers = resp
         .headers
         .iter()
@@ -493,38 +595,102 @@ fn parse_response(buf: &[u8], limit: usize) -> Result<Outcome> {
             Some((header.name.to_owned(), value.trim().to_owned()))
         })
         .collect();
+    let body = if chunked {
+        // Keep the wire-size bound as well as the decoded-body bound.
+        let remaining = limit.saturating_add(MAX_HEADER_BYTES) - head.len();
+        read_chunked_body(&mut reader.take(remaining as u64), limit).await?
+    } else {
+        let size = content_length.unwrap_or(limit);
+        let mut body = Vec::new();
+        append_body(reader, &mut body, size, size).await?;
+        if let Some(declared) = content_length {
+            // We request Connection: close. An EOF check also rejects
+            // bytes sent beyond the declared length.
+            if body.len() != declared || !reader.fill_buf().await?.is_empty() {
+                bail!("response body length does not match Content-Length");
+            }
+        } else if body.len() == limit && !reader.fill_buf().await?.is_empty() {
+            bail!("response exceeds max body size ({limit} bytes)");
+        }
+        body
+    };
     Ok(Outcome::Body(Response { body, headers }))
 }
 
-fn decode_chunked(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
+async fn append_body(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    body: &mut Vec<u8>,
+    size: usize,
+    limit: usize,
+) -> std::io::Result<()> {
+    let end = body.len() + size;
+    while body.len() < end {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let count = available.len().min(end - body.len());
+        let needed = body.len() + count;
+        if needed > body.capacity() {
+            // Grow as bytes arrive and clamp geometric growth to the cap.
+            let capacity = needed.max(body.capacity().saturating_mul(2).min(limit));
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&available[..count]);
+        reader.consume(count);
+    }
+    Ok(())
+}
+
+async fn read_chunked_body(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut body = Vec::new();
+    let mut line = Vec::new();
     loop {
-        let line_end = input
-            .windows(2)
-            .position(|w| w == b"\r\n")
+        line.clear();
+        (&mut *reader)
+            .take(MAX_CHUNK_LINE_BYTES as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        let size_text = line
+            .strip_suffix(b"\r\n")
             .ok_or_else(|| anyhow!("incomplete chunk-size line"))?;
-        let size_text = std::str::from_utf8(&input[..line_end])
-            .map_err(|e| anyhow!("non-UTF-8 chunk size: {e}"))?;
+        let size_text =
+            std::str::from_utf8(size_text).map_err(|e| anyhow!("non-UTF-8 chunk size: {e}"))?;
         let size =
             usize::from_str_radix(size_text.split(';').next().unwrap_or_default().trim(), 16)
-                .map_err(|e| anyhow!("invalid chunk size '{size_text}': {e}"))?;
-        input = &input[line_end + 2..];
+                .map_err(|e| anyhow!("invalid chunk size: {e}"))?;
 
         if size == 0 {
-            // A zero chunk is followed by optional trailers and a final CRLF.
-            if input == b"\r\n" || input.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(body);
-            }
-            bail!("incomplete chunked response trailers");
+            break;
         }
-        if size > limit.saturating_sub(body.len()) {
+        if size > limit - body.len() {
             bail!("response exceeds max body size ({limit} bytes)");
         }
-        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+        let end = body.len() + size;
+        append_body(reader, &mut body, size, limit).await?;
+        let mut crlf = [0; 2];
+        if body.len() != end {
             bail!("incomplete chunk data");
         }
-        body.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        reader.read_exact(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            bail!("incomplete chunk data");
+        }
+    }
+
+    // A zero chunk is followed by optional trailers and a final CRLF.
+    let mut trailers = reader.take(MAX_HEADER_BYTES as u64);
+    loop {
+        line.clear();
+        trailers.read_until(b'\n', &mut line).await?;
+        match line.as_slice() {
+            b"\r\n" => return Ok(body),
+            line if line.ends_with(b"\r\n") => {}
+            _ => bail!("incomplete chunked response trailers"),
+        }
     }
 }
 
@@ -535,7 +701,7 @@ fn decode_chunked(mut input: &[u8], limit: usize) -> Result<Vec<u8>> {
 /// no `name:` field, or if that name isn't in the map (e.g. it failed to
 /// load during proxy construction).
 pub fn first_named_proxy(
-    raw_proxies: Option<&[std::collections::HashMap<String, serde_yaml::Value>]>,
+    raw_proxies: Option<&[std::collections::HashMap<String, serde_json::Value>]>,
     proxies: &std::collections::HashMap<smol_str::SmolStr, Arc<dyn Proxy>>,
 ) -> Option<Arc<dyn Proxy>> {
     let entry = raw_proxies?.first()?;
@@ -546,20 +712,33 @@ pub fn first_named_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Dial, ScriptedProxy};
 
-    #[test]
-    fn parse_response_decodes_chunked_body_and_extensions() {
+    #[tokio::test]
+    async fn read_response_decodes_chunked_body_and_extensions() {
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;foo=bar\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n";
-        match parse_response(response, MAX_BODY_BYTES).unwrap() {
+        let (mut client, mut server) = tokio::io::duplex(response.len());
+        server.write_all(response).await.unwrap();
+        // The terminal chunk finishes the response even if the socket is
+        // still open.
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_response(&mut client, MAX_BODY_BYTES),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        match result {
             Outcome::Body(response) => assert_eq!(response.body, b"Wikipedia"),
             Outcome::Redirect(_) => panic!("unexpected redirect"),
         }
     }
 
-    #[test]
-    fn parse_response_keeps_header_fields_for_lookup() {
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSubscription-Userinfo:  upload=1; total=2 \r\nX-Dup: first\r\nx-dup: second\r\nX-Bin: \xff\r\n\r\nok";
-        let Outcome::Body(response) = parse_response(response, MAX_BODY_BYTES).unwrap() else {
+    #[tokio::test]
+    async fn read_response_keeps_header_fields_for_lookup() {
+        let mut response = &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSubscription-Userinfo:  upload=1; total=2 \r\nX-Dup: first\r\nx-dup: second\r\nX-Bin: \xff\r\n\r\nok"[..];
+        let Outcome::Body(response) = read_response(&mut response, MAX_BODY_BYTES).await.unwrap()
+        else {
             panic!("unexpected redirect");
         };
         assert_eq!(response.body, b"ok");
@@ -581,66 +760,108 @@ mod tests {
         assert_eq!(response.header("etag"), None);
     }
 
-    #[test]
-    fn parse_response_rejects_truncated_chunk() {
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
-        assert!(parse_response(response, MAX_BODY_BYTES).is_err());
+    #[tokio::test]
+    async fn read_response_rejects_truncated_chunk() {
+        let mut response = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc"[..];
+        assert!(read_response(&mut response, MAX_BODY_BYTES).await.is_err());
     }
 
-    /// `Proxy` whose `dial_tcp` never completes — models an adapter dialing an
-    /// unreachable upstream with no protocol-level connect timeout.
-    struct HangingProxy {
-        health: meow_common::ProxyHealth,
-    }
-
-    #[async_trait::async_trait]
-    impl meow_common::ProxyAdapter for HangingProxy {
-        fn name(&self) -> &str {
-            "hang"
-        }
-        fn adapter_type(&self) -> meow_common::AdapterType {
-            meow_common::AdapterType::Direct
-        }
-        fn addr(&self) -> &str {
-            ""
-        }
-        fn support_udp(&self) -> bool {
-            false
-        }
-        async fn dial_tcp(
-            &self,
-            _m: &Metadata,
-        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
-            std::future::pending().await
-        }
-        async fn dial_udp(
-            &self,
-            _m: &Metadata,
-        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
-            Err(meow_common::MeowError::NotSupported(
-                "hang: dial_udp".into(),
-            ))
-        }
-        fn health(&self) -> &meow_common::ProxyHealth {
-            &self.health
+    #[tokio::test]
+    async fn read_response_bounds_headers_chunk_lines_and_trailers() {
+        let oversized_headers = format!(
+            "HTTP/1.1 200 OK\r\nX-Header: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_BYTES)
+        );
+        let oversized_chunk_line = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;ext={}\r\n\r\n",
+            "a".repeat(MAX_CHUNK_LINE_BYTES)
+        );
+        let oversized_trailers = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_BYTES)
+        );
+        for response in [oversized_headers, oversized_chunk_line, oversized_trailers] {
+            assert!(read_response(&mut response.as_bytes(), MAX_BODY_BYTES)
+                .await
+                .is_err());
         }
     }
 
-    impl Proxy for HangingProxy {
-        fn alive(&self) -> bool {
-            true
+    #[tokio::test]
+    async fn fetch_errors_omit_url_credentials() {
+        for (url, category) in [
+            (
+                "http://user:secret-password@127.0.0.1:invalid/private-token?token=query-secret",
+                "invalid URL",
+            ),
+            (
+                "file:///private-token?token=query-secret",
+                "unsupported URL scheme",
+            ),
+        ] {
+            let error = fetch_direct(url).await.unwrap_err();
+            assert!(error.to_string().contains(category), "{error}");
+            let diagnostic = format!("{error} {error:#} {error:?}");
+            for secret in ["secret-password", "private-token", "query-secret"] {
+                assert!(!diagnostic.contains(secret), "{diagnostic}");
+            }
         }
-        fn alive_for_url(&self, _url: &str) -> bool {
-            true
+    }
+
+    #[tokio::test]
+    async fn fetch_status_errors_omit_response_content() {
+        for response in [
+            b"HTTP/1.1 403 body-secret\r\nContent-Length: 11\r\n\r\nbody-secret".as_slice(),
+            b"HTTP/1.1 503 Unavailable\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nbody-secret\r\n0\r\n\r\n".as_slice(),
+        ] {
+            let url = spawn_raw_http_server(response).await;
+            let error = fetch_direct(&url).await.unwrap_err();
+            let status = std::str::from_utf8(&response[9..12]).unwrap();
+            assert_eq!(error.to_string(), format!("HTTP {status}"));
+            assert!(!format!("{error:#} {error:?}").contains("body-secret"));
         }
-        fn last_delay(&self) -> u16 {
-            0
+    }
+
+    #[tokio::test]
+    async fn fetch_redirect_errors_omit_location() {
+        let url = spawn_raw_http_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://user:secret-password@127.0.0.1:invalid/private-token?token=query-secret\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let error = fetch_direct(&url).await.unwrap_err();
+        assert!(error.to_string().contains("bad redirect Location"));
+        let diagnostic = format!("{error} {error:#} {error:?}");
+        for secret in ["secret-password", "private-token", "query-secret"] {
+            assert!(!diagnostic.contains(secret), "{diagnostic}");
         }
-        fn last_delay_for_url(&self, _url: &str) -> u16 {
-            0
-        }
-        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
-            Vec::new()
+    }
+
+    #[tokio::test]
+    async fn fetch_redirect_limit_omits_original_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/private-token?token=query-secret",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            for _ in 0..=MAX_REDIRECTS {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let received = stream.read(&mut request).await.unwrap();
+                assert!(received > 0);
+                stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /private-token?token=query-secret\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), fetch_direct(&url))
+            .await
+            .unwrap()
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.to_string().contains("too many redirects"));
+        let diagnostic = format!("{error} {error:#} {error:?}");
+        for secret in ["private-token", "query-secret"] {
+            assert!(!diagnostic.contains(secret), "{diagnostic}");
         }
     }
 
@@ -648,9 +869,7 @@ mod tests {
     // the CONNECT_TIMEOUT fires immediately instead of after a real 15 s.
     #[tokio::test(start_paused = true)]
     async fn connect_timeout_bounds_hung_dial() {
-        let proxy: Arc<dyn Proxy> = Arc::new(HangingProxy {
-            health: meow_common::ProxyHealth::new(),
-        });
+        let proxy: Arc<dyn Proxy> = ScriptedProxy::arc("hang", Dial::Hang);
         let err = fetch_via_proxy("http://192.0.2.1/rules.yaml", &proxy)
             .await
             .unwrap_err();
@@ -683,7 +902,7 @@ mod tests {
     async fn response_bytes_capped_rejects_oversize_content_length() {
         let url =
             spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nshort").await;
-        let err = fetch_capped(&url, None, &[], 16).await.unwrap_err();
+        let err = fetch_capped(&url, None, &[], 16, false).await.unwrap_err();
         assert!(
             err.to_string().contains("exceeds max body size"),
             "unexpected error: {err}"
@@ -699,7 +918,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
         )
         .await;
-        let err = fetch_capped(&url, None, &[], 8).await.unwrap_err();
+        let err = fetch_capped(&url, None, &[], 8, false).await.unwrap_err();
         assert!(
             err.to_string().contains("exceeds max body size"),
             "unexpected error: {err}"
@@ -709,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn response_bytes_capped_accepts_body_within_limit() {
         let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
-        let response = fetch_capped(&url, None, &[], 16).await.unwrap();
+        let response = fetch_capped(&url, None, &[], 16, false).await.unwrap();
         assert_eq!(response.body, b"hello");
     }
 
@@ -720,16 +939,17 @@ mod tests {
         assert!(error.to_string().contains("does not match Content-Length"));
     }
 
-    #[test]
-    fn content_length_framing_rejects_extra_bytes_and_conflicting_lengths() {
-        for response in [
+    #[tokio::test]
+    async fn content_length_framing_rejects_extra_bytes_and_conflicting_lengths() {
+        for mut response in [
             &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nabc"[..],
             &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc"[..],
         ] {
-            assert!(parse_response(response, MAX_BODY_BYTES).is_err());
+            assert!(read_response(&mut response, MAX_BODY_BYTES).await.is_err());
         }
+        let mut response = &b"HTTP/1.1 200 OK\r\n\r\nabc"[..];
         assert!(
-            matches!(parse_response(b"HTTP/1.1 200 OK\r\n\r\nabc", MAX_BODY_BYTES).unwrap(), Outcome::Body(response) if response.body == b"abc")
+            matches!(read_response(&mut response, MAX_BODY_BYTES).await.unwrap(), Outcome::Body(response) if response.body == b"abc")
         );
     }
 
@@ -1091,5 +1311,552 @@ mod tests {
         // Surrounding whitespace is trimmed before lookup.
         assert!(resolve_download_proxy(&registry, Some(" front ")).is_ok());
         assert!(resolve_download_proxy(&registry, Some("missing")).is_err());
+    }
+
+    /// `Proxy` that succeeds the first `dial_tcp` and fails the second —
+    /// pins "only the first hop's dial failure may fall back": a mid-chain
+    /// (redirect-hop) dial error must NOT retry the fetch direct.
+    struct FailOnSecondDialProxy {
+        dials: std::sync::atomic::AtomicUsize,
+        health: meow_common::ProxyHealth,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for FailOnSecondDialProxy {
+        fn name(&self) -> &str {
+            "fail-second"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            if self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                // First dial "succeeds" — stand up a loopback stream pair
+                // so the request can be written and the redirect read.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let (server, _) = listener.accept().await.unwrap();
+                // Speak the HTTP/1.1 redirect the test origin would send.
+                tokio::spawn(async move {
+                    let mut server = server;
+                    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                    let mut buf = [0u8; 2048];
+                    let _ = server.read(&mut buf).await;
+                    let _ = server
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/next\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                });
+                return Ok(Box::new(client));
+            }
+            Err(meow_common::MeowError::NotSupported(
+                "fail-second: second dial refused".into(),
+            ))
+        }
+        async fn dial_udp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported(
+                "fail-second: dial_udp".into(),
+            ))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for FailOnSecondDialProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// The geodata-only fallback: a failed proxy dial on the FIRST hop
+    /// retries the fetch direct and still returns the body.
+    #[tokio::test]
+    async fn fetch_or_direct_falls_back_on_initial_dial_failure() {
+        let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let proxy: Arc<dyn Proxy> = ScriptedProxy::arc("failing", Dial::Fail);
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_or_direct(&url, Some(&proxy), &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body, b"ok");
+    }
+
+    /// Without the opt-in the same failing dial stays a loud error.
+    #[tokio::test]
+    async fn fetch_does_not_fall_back_without_opt_in() {
+        let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let proxy: Arc<dyn Proxy> = ScriptedProxy::arc("failing", Dial::Fail);
+        let err = fetch(&url, Some(&proxy), &[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("dial via proxy"),
+            "unexpected error: {err}"
+        );
+        // The `ProxyDialFailed` marker adds no link of its own to the
+        // chain, so the alternate format names the failure once.
+        let chain = format!("{err:#}");
+        assert_eq!(chain.matches("dial via proxy").count(), 1, "{chain}");
+    }
+
+    /// A dial failure on a REDIRECT hop is mid-chain — it must surface as
+    /// an error rather than restarting the fetch direct (attempt 0 only).
+    #[tokio::test]
+    async fn fetch_or_direct_does_not_fall_back_after_redirect() {
+        let proxy: Arc<dyn Proxy> = Arc::new(FailOnSecondDialProxy {
+            dials: std::sync::atomic::AtomicUsize::new(0),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_or_direct("http://example.invalid/start", Some(&proxy), &[]),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("dial via proxy"),
+            "the second-hop dial failure must stay loud: {err}"
+        );
+    }
+
+    /// A failed proxy dial times out the first hop and still falls back
+    /// when the opt-in is on — the CONNECT_TIMEOUT marker counts as a
+    /// connect-phase failure too.
+    #[tokio::test(start_paused = true)]
+    async fn fetch_or_direct_falls_back_on_dial_timeout() {
+        let url = spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let proxy: Arc<dyn Proxy> = ScriptedProxy::arc(
+            "expire",
+            Dial::Expire {
+                by: CONNECT_TIMEOUT + Duration::from_secs(1),
+            },
+        );
+        let body = fetch_or_direct(&url, Some(&proxy), &[]).await.unwrap();
+        assert_eq!(body, b"ok");
+    }
+
+    /// `Proxy` whose `dial_tcp` SUCCEEDS by connecting to a fixed upstream
+    /// address — models a working proxy whose origin then answers an HTTP
+    /// error.
+    struct StaticDialProxy {
+        addr: std::net::SocketAddr,
+        health: meow_common::ProxyHealth,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for StaticDialProxy {
+        fn name(&self) -> &str {
+            "static-dial"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            let stream = tokio::net::TcpStream::connect(self.addr).await?;
+            Ok(Box::new(stream))
+        }
+        async fn dial_udp(
+            &self,
+            _m: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported(
+                "static-dial: dial_udp".into(),
+            ))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for StaticDialProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// The other arm of "connect-phase only": the dial succeeds but the
+    /// origin answers HTTP 5xx — a post-dial failure, so NO direct retry
+    /// may run. Proof: the fetch URL itself is a healthy origin, so a
+    /// fallback would have returned its body; the 5xx must surface.
+    #[tokio::test]
+    async fn fetch_or_direct_does_not_fall_back_on_http_error() {
+        let bad_url = spawn_raw_http_server(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let good_url =
+            spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let bad_addr = bad_url
+            .strip_prefix("http://")
+            .and_then(|s| s.strip_suffix('/'))
+            .unwrap()
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        let proxy: Arc<dyn Proxy> = Arc::new(StaticDialProxy {
+            addr: bad_addr,
+            health: meow_common::ProxyHealth::new(),
+        });
+        let err = fetch_or_direct(&good_url, Some(&proxy), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("HTTP 500"),
+            "the post-dial 5xx must stay loud, no direct retry: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_meow_http_system_ca_table() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_meow_http_system_ca(None), HttpSystemCa::On);
+        assert_eq!(
+            parse_meow_http_system_ca(Some(OsStr::new("true"))),
+            HttpSystemCa::On
+        );
+        assert_eq!(
+            parse_meow_http_system_ca(Some(OsStr::new("false"))),
+            HttpSystemCa::Off
+        );
+        for invalid in ["", " true", "true ", "TRUE", "True", "1", "yes", "on"] {
+            assert_eq!(
+                parse_meow_http_system_ca(Some(OsStr::new(invalid))),
+                HttpSystemCa::On,
+                "{invalid:?} must be invalid and fall back to the default"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let invalid = std::ffi::OsString::from_wide(&[0xD800]);
+            assert_eq!(parse_meow_http_system_ca(Some(&invalid)), HttpSystemCa::On);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+            assert_eq!(parse_meow_http_system_ca(Some(&invalid)), HttpSystemCa::On);
+        }
+    }
+
+    const CHILD_KIND: &str = "MEOW_INTERNAL_HTTP_CA_CHILD";
+    const CHILD_URL: &str = "MEOW_INTERNAL_HTTP_CA_URL";
+
+    struct TestCert {
+        cert: boring::x509::X509,
+        key: boring::pkey::PKey<boring::pkey::Private>,
+    }
+
+    fn make_ca(cn: &str) -> TestCert {
+        make_test_cert(cn, true, &[], &[], None)
+    }
+
+    fn make_leaf(cn: &str, dns: &[&str], ips: &[&str], issuer: &TestCert) -> TestCert {
+        make_test_cert(cn, false, dns, ips, Some(issuer))
+    }
+
+    fn make_test_cert(
+        cn: &str,
+        is_ca: bool,
+        dns: &[&str],
+        ips: &[&str],
+        issuer: Option<&TestCert>,
+    ) -> TestCert {
+        use boring::{
+            asn1::{Asn1Integer, Asn1Time},
+            bn::BigNum,
+            ec::{EcGroup, EcKey},
+            hash::MessageDigest,
+            nid::Nid,
+            pkey::PKey,
+            x509::{
+                extension::{BasicConstraints, KeyUsage, SubjectAlternativeName},
+                X509Name, X509,
+            },
+        };
+        let key = PKey::from_ec_key(
+            EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut name_b = X509Name::builder().unwrap();
+        name_b.append_entry_by_text("CN", cn).unwrap();
+        let subject = name_b.build();
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        let serial = Asn1Integer::from_bn(&BigNum::from_u32(7).unwrap()).unwrap();
+        b.set_serial_number(&serial).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_subject_name(&subject).unwrap();
+        match issuer {
+            Some(iss) => b.set_issuer_name(iss.cert.subject_name()).unwrap(),
+            None => b.set_issuer_name(&subject).unwrap(),
+        }
+        if is_ca {
+            b.append_extension(&BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            b.append_extension(
+                &KeyUsage::new()
+                    .critical()
+                    .key_cert_sign()
+                    .crl_sign()
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        } else {
+            let mut san = SubjectAlternativeName::new();
+            for name in dns {
+                san.dns(name);
+            }
+            for ip in ips {
+                san.ip(ip);
+            }
+            let ctx = b.x509v3_context(issuer.map(|iss| &*iss.cert), None);
+            b.append_extension(&san.build(&ctx).unwrap()).unwrap();
+        }
+        let issuer_key = issuer.map_or(&key, |iss| &iss.key);
+        b.sign(issuer_key, MessageDigest::sha256()).unwrap();
+        TestCert {
+            cert: b.build(),
+            key,
+        }
+    }
+
+    impl TestCert {
+        fn pem_pair(&self) -> (Vec<u8>, Vec<u8>) {
+            (
+                self.cert.to_pem().unwrap(),
+                self.key.private_key_to_pem_pkcs8().unwrap(),
+            )
+        }
+    }
+
+    async fn spawn_https_origin(leaf: &TestCert, bodies: &'static [&'static [u8]]) -> String {
+        use meow_transport::tls::server::{TlsServer, TlsServerConfig};
+        let (cert_pem, key_pem) = leaf.pem_pair();
+        let server = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: cert_pem,
+            private_key_pem: key_pem,
+            alpn: Vec::new(),
+        })
+        .expect("tls server");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let server = server.clone();
+                let hits = std::sync::Arc::clone(&hits);
+                tokio::spawn(async move {
+                    let Ok(mut stream) = server.accept(Box::new(tcp)).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let i = hits
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        .min(bodies.len().saturating_sub(1));
+                    let body = bodies[i];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("https://127.0.0.1:{}/", addr.port())
+    }
+
+    fn write_ca_pem(ca: &TestCert) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, ca.cert.to_pem().unwrap()).unwrap();
+        (dir, path)
+    }
+
+    async fn run_system_ca_child(
+        kind: &str,
+        url: &str,
+        ca_pem: Option<&std::path::Path>,
+        system_ca: Option<&str>,
+    ) -> std::process::Output {
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "internal_http::tests::https_system_ca_child",
+            "--exact",
+            "--nocapture",
+        ]);
+        cmd.env(CHILD_KIND, kind);
+        cmd.env(CHILD_URL, url);
+        cmd.env_remove("MEOW_HTTP_SYSTEM_CA");
+        cmd.env_remove("SSL_CERT_FILE");
+        cmd.env_remove("SSL_CERT_DIR");
+        if let Some(value) = system_ca {
+            cmd.env("MEOW_HTTP_SYSTEM_CA", value);
+        }
+        if let Some(path) = ca_pem {
+            cmd.env("SSL_CERT_FILE", path);
+        }
+        cmd.output().await.expect("spawn system-ca child")
+    }
+
+    fn assert_child_ok(output: &std::process::Output) {
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Child entry for env-sensitive HTTPS fetches. No-op in the parent
+    /// suite; the parent re-executes this binary with `--exact`.
+    #[tokio::test]
+    async fn https_system_ca_child() {
+        let Ok(kind) = std::env::var(CHILD_KIND) else {
+            return;
+        };
+        let url = std::env::var(CHILD_URL).expect("child url");
+        match kind.as_str() {
+            "accept-refresh" => {
+                let first = fetch_direct(&url).await.expect("first fetch");
+                let second = fetch_direct(&url).await.expect("refresh fetch");
+                assert_eq!(first, b"v1");
+                assert_eq!(second, b"v2");
+            }
+            "reject" => {
+                let err = fetch_direct(&url).await.expect_err("must reject");
+                let msg = format!("{err:#}").to_ascii_lowercase();
+                assert!(
+                    !msg.contains("timed out"),
+                    "reject must be a verify failure, not a hang: {err:#}"
+                );
+                assert!(
+                    msg.contains("tls") || msg.contains("certificate") || msg.contains("handshake"),
+                    "expected a TLS failure, got {err:#}"
+                );
+            }
+            other => panic!("unknown child kind {other}"),
+        }
+    }
+
+    /// BEFORE: a matching-hostname leaf signed by a private CA is rejected
+    /// when `MEOW_HTTP_SYSTEM_CA=false` even if `SSL_CERT_FILE` points at
+    /// the CA (Mozilla-only; native loader not used). A CA that is not in
+    /// the native store also fails under default On (this process, env
+    /// unset, no `SSL_CERT_FILE`).
+    #[tokio::test]
+    async fn https_private_ca_rejected_without_system_ca() {
+        if std::env::var_os(CHILD_KIND).is_some() {
+            return;
+        }
+        let ca = make_ca("provider-test CA");
+        let leaf = make_leaf("127.0.0.1", &[], &["127.0.0.1"], &ca);
+        let url = spawn_https_origin(&leaf, &[b"v1"]).await;
+        let err = fetch_direct(&url).await.expect_err("untrusted private CA");
+        let msg = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            !msg.contains("timed out"),
+            "a CA absent from the native store must reject, not hang: {err:#}"
+        );
+        assert!(
+            msg.contains("tls") || msg.contains("certificate") || msg.contains("handshake"),
+            "a CA absent from the native store must fail under default On: {err:#}"
+        );
+
+        let (_dir, pem) = write_ca_pem(&ca);
+        let false_child = run_system_ca_child("reject", &url, Some(&pem), Some("false")).await;
+        assert_child_ok(&false_child);
+    }
+
+    /// AFTER: unset (default On) and `MEOW_HTTP_SYSTEM_CA=true` plus the
+    /// CA visible to the native loader (`SSL_CERT_FILE`) accept the initial
+    /// fetch and a refresh with a changed payload. Wrong hostname and an
+    /// untrusted CA still fail with On.
+    #[tokio::test]
+    async fn https_private_ca_accepted_with_system_ca() {
+        if std::env::var_os(CHILD_KIND).is_some() {
+            return;
+        }
+        let ca = make_ca("provider-test CA");
+        let leaf = make_leaf("127.0.0.1", &[], &["127.0.0.1"], &ca);
+        let url_unset = spawn_https_origin(&leaf, &[b"v1", b"v2"]).await;
+        let url_true = spawn_https_origin(&leaf, &[b"v1", b"v2"]).await;
+        let (_dir, pem) = write_ca_pem(&ca);
+        let default_on = run_system_ca_child("accept-refresh", &url_unset, Some(&pem), None).await;
+        assert_child_ok(&default_on);
+        let accepted =
+            run_system_ca_child("accept-refresh", &url_true, Some(&pem), Some("true")).await;
+        assert_child_ok(&accepted);
+
+        let wrong = make_leaf("wrong.example", &["wrong.example"], &[], &ca);
+        let wrong_url = spawn_https_origin(&wrong, &[b"nope"]).await;
+        let wrong_child = run_system_ca_child("reject", &wrong_url, Some(&pem), None).await;
+        assert_child_ok(&wrong_child);
+
+        let other = make_ca("untrusted CA");
+        let untrusted = make_leaf("127.0.0.1", &[], &["127.0.0.1"], &other);
+        let untrusted_url = spawn_https_origin(&untrusted, &[b"nope"]).await;
+        let untrusted_child = run_system_ca_child("reject", &untrusted_url, Some(&pem), None).await;
+        assert_child_ok(&untrusted_child);
     }
 }

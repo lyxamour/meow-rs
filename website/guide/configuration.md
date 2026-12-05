@@ -22,15 +22,28 @@ Use it as a pre-flight check.
 | `mode` | string | `rule` | Tunnel mode: `rule`, `global`, or `direct` |
 | `log-level` | string | `info` | `debug` · `info` · `warning`/`warn` · `error` · `silent` |
 | `ipv6` | bool | `false` | Enable IPv6 (AAAA) resolution |
-| `strict` | bool | `false` | Fail on unparseable entries instead of warn-and-skip |
+| `strict` | bool | — | Broad warn-and-skip leniency for proxies/groups/providers stays the default; operator-authored `rules:`, `sub-rules:`, and local rule-provider payloads are strict-checked unless this key is explicitly `false` |
 | `external-controller` | string | — | REST API listen address, e.g. `127.0.0.1:9090` |
+| `external-controller-tls` | string | — | Additional HTTPS API listen address, coexisting with the plain one; identity comes from `tls.certificate`/`tls.private-key` (inline PEM pair or paths under the daemon home/`SAFE_PATHS`), or an ephemeral self-signed cert when both are unset. Needs the `api-tls` build feature (in `full`/`default`, not `minimal` — there it warns "not compiled into this build") |
+| `external-controller-unix` | string | — | API over a Unix socket (relative resolves under the daemon home); owner-only `0600`, same Bearer auth, only a verified stale socket is reclaimed |
+| `external-controller-pipe` | string | — | API over a Windows named pipe (parsed everywhere, served on Windows only; warn-ignored elsewhere) |
+| `external-controller-cors` | map | — | API CORS policy: `allow-origins` (list of origins/globs, `[]` = allow-all) and `allow-private-network` (default `true`), in upstream's configured `cors.New` wire shape (max-age 300, per-header echo). An *absent* map resolves the same `["*"]`/`true` defaults — needs a `secret` for any CORS at all (deliberate divergence; upstream's `secret: ""` permissive mode is not served) |
+| `tls` | map | — | `certificate`/`private-key` feed `external-controller-tls` only (both or neither); `client-auth-type`, `client-auth-certificates`, `ech-key`, `custom-certifactes` are parsed but ignored with a warning |
+| `external-controller-routing-mark` | u32 | — | Parsed, ignored with a warning (controller-socket `SO_MARK` not implemented) |
 | `secret` | string | — | API bearer-token secret (empty = no auth) |
 | `external-ui` | string | — | Directory of static dashboard files served at `/ui` |
 | `external-ui-name` | string | — | Sub-directory within `external-ui` holding the files |
 | `external-ui-url` | string | — | URL the UI archive can be fetched from (recorded only) |
 | `tproxy-sni` | bool | `true` | SNI sniffing on the TProxy listener (deprecated — use `sniffer`) |
 | `routing-mark` | u32 | — | Linux `SO_MARK` for transparent-proxy loop avoidance |
+| `global-client-fingerprint` | string | — | Default uTLS ClientHello profile for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint` (`chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `random`, …; node value wins, an omitted/empty node value inherits the global, `none` opts out). Baked into adapters at parse — changes ride a full config load |
+| `global-ua` | string | `clash.meta/<version>` | `User-Agent` on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""` clears, `PATCH /configs` applies live |
 | `max-connections` | usize | `256` | Global cap on concurrent inbound connections (`0` = unlimited); inherited by the TUN listener |
+| `tcp-keepalive` | bool | `true` | `SO_KEEPALIVE` on every accepted inbound socket (listener-startup snapshot) |
+| `tcp-keepalive-idle` | u64 (s) | `300` | Socket silence before the first keepalive probe (`1`–`32767`) |
+| `tcp-keepalive-interval` | u64 (s) | `30` | Interval between keepalive probes (`1`–`32767`) |
+| `tcp-keepalive-probes` | u32 | `5` | Unanswered probes before the peer is declared dead (`1`–`127`; not settable on Windows) |
+| `tcp-idle-timeout` | u64 (s) | — | Whole-connection relay idle bound: a relay silent in both directions this long is torn down (absent or `0` = disabled — opt-in; `PUT /configs` applies it to relays started after the commit) |
 | `authentication` | list | `[]` | Inbound `user:pass` credentials for HTTP/SOCKS5 |
 | `skip-auth-prefixes` | list | `[]` | CIDRs exempt from inbound auth |
 | `hosts` | map | — | Static host → IP(s) mappings |
@@ -46,6 +59,12 @@ Use it as a pre-flight check.
 | `listeners` | list | — | Explicit named listeners — [Listeners](./listeners) |
 | `tun` | block | off | TUN inbound (Wintun on Windows) — [Transparent Proxy](./transparent-proxy) |
 | `geodata` | block | — | GeoIP / ASN / GeoSite databases — [Geodata](./geodata) |
+
+Internal HTTPS downloads (providers, subscriptions, geodata, `external-ui-url`)
+verify against bundled Mozilla roots plus the OS trust store (mihomo-like).
+Set `MEOW_HTTP_SYSTEM_CA=false` to restore Mozilla-only; see
+[Providers](./providers#type-http). Hostname and chain checks stay on.
+Outbound proxy TLS is not affected.
 
 ## Tunnel modes
 
@@ -84,6 +103,11 @@ hosts:
   example.com: [10.0.0.1, 10.0.0.2]
   "+.internal.corp": 10.0.0.254
 ```
+
+Keys a domain query can never match — an empty label (`a..b`, `..x`) or an
+all-dots/prefix-only body (`"."`, `"+."`) — are logged as warnings and become
+errors under `strict: true`. Trailing-dot spellings (`x.com.`) are legal and
+land on the same entry as `x.com`.
 
 ## Subscriptions
 
@@ -258,16 +282,42 @@ to upstream mihomo, the following are hard load-time errors instead of warnings:
 Forward-compatibility fields that meow-rs does not implement (e.g. some `geodata`
 sub-keys) are accepted and ignored with a one-time warning so upstream configs still load.
 
-### `strict: true` — fail loudly on unparseable entries
+### `strict` — fail loudly on unparseable entries
 
-By default an entry that fails to parse — a `proxies:` node, a `proxy-groups:` block, a
-`rules:` line, a `proxy-providers:` or `rule-providers:` definition, or a node inside a
-provider payload — is logged and skipped so one bad line cannot take down the whole
-config. Setting `strict: true` promotes every such skip to a hard load-time error:
+Strictness is split in two. **Local routing policy is strict by default**: an
+operator-authored `rules:` line, a `sub-rules:` block entry, or a malformed entry inside
+a local (`type: inline`/`type: file`) rule-provider payload that fails to parse is a hard
+load-time error when the `strict` key is omitted — one bad rule line means the config
+does not load. This is deliberate: routing policy decides where your traffic goes, and a
+silently skipped rule is a silent misroute. Spell the compatibility behavior explicitly
+if you need the historical warn-and-skip:
+
+```yaml
+strict: false
+```
+
+Everything else — a `proxies:` node, a `proxy-groups:` block, a `proxy-providers:` or
+`rule-providers:` definition, or a node inside an acquired provider payload — still
+defaults to lenient: it is logged and skipped so one bad line cannot take down the whole
+config. Setting `strict: true` promotes every such skip to a hard load-time error as
+well (and rules stay strict, as under omission):
 
 ```yaml
 strict: true
 ```
+
+Subscription-contributed rules keep their feed leniency under an omitted `strict` key —
+the split exists so feeds you do not control cannot break startup, while lines you wrote
+yourself are checked. Rules you add through the REST API are always strict-checked under
+omission, regardless of what a subscription contributed. Attribution is conservative:
+when a rule string could be either a feed copy or an operator copy, it strict-checks.
+
+Before restarting into a hand-edited config, validate it with `meow -f config.yaml -t` —
+the strict rule admission means a typo that lenient mode used to skip now stops the
+daemon entirely. The one deliberate exception is `PUT /configs?force=true`: a force
+commit may persist a document whose *non-rule* sections fail strict validation, but rule
+admission is always validated first and a rule-invalid document is rejected even under
+force, because it would fail the next boot identically.
 
 Strict also promotes a few related warn-and-drop behaviors: a group `proxies:` member or
 `use:` provider name that resolves to nothing, a `proxies:`/`proxy-groups:` entry named
@@ -295,4 +345,6 @@ a strict PUT can be rejected by a payload a lenient load accepted. And
 `strict: true` combined with `subscriptions:` means a
 subscription delivering an unparseable node makes every refresh fail — the
 previous config is kept, but check subscription contents before enabling
-strict.
+strict. Note `strict: true` also strict-checks subscription-contributed
+*rules* — the feed leniency described above applies only when the key is
+omitted.

@@ -32,8 +32,10 @@ In scope:
 
 1. `nameserver_policy: { pattern: [nameservers] }` YAML field parsed
    in `meow-config/src/dns_parser.rs`.
-2. Domain patterns: exact domain and `+.` prefix (sub-domain wildcard:
-   `+.corp.internal` matches `corp.internal` and all subdomains).
+2. Domain patterns: exact (bare) domains and the wildcard prefixes `+.`
+   (apex plus any-depth subdomains), `*.` (exactly one subdomain label),
+   and `.` (any-depth subdomains, apex excluded) — the same four kinds
+   `DomainTrie` accepts everywhere else.
    No `geosite:` or `rule-set:` references in M1 — defer to M1.D-2
    and a later DNS-rules integration spec.
 3. Nameserver URLs per policy entry: same URL syntax as M1.E-1
@@ -91,11 +93,56 @@ Field reference — `nameserver-policy`:
 | Format | Meaning |
 |--------|---------|
 | `"exact.domain": [servers]` | Exact match on `exact.domain`. |
-| `"+.sub.domain": [servers]` | Matches `sub.domain` and all subdomains (`*.sub.domain`). |
+| `"+.sub.domain": [servers]` | Matches `sub.domain` itself and all subdomains at any depth. |
+| `"*.sub.domain": [servers]` | Matches exactly one subdomain label (`a.sub.domain`); neither `sub.domain` nor `a.b.sub.domain`. |
+| `".sub.domain": [servers]` | Matches subdomains at any depth (`a.sub.domain`, `a.b.sub.domain`); never `sub.domain` itself. |
 | `"geosite:<cat>[,<cat>]": [servers]` | Matches domains in the geosite DB category/ies. Requires a loaded geosite DB; skipped with a warning if absent. |
 | `"rule-set:<name>[,<name>]": [servers]` | Matches domains in the named rule-provider. Provider behavior must be `domain` (or `classical`, warned); `ipcidr` is a hard error; a missing provider is a hard error. |
 | Value is a string | Treated as a single-element list. |
 | Value is a list | Multiple nameservers for this policy; first responding wins. |
+
+**Lookup order — document order is the priority** (mihomo
+`parseNameServerPolicy` + `makePolicy` parity): the policy is a sequence of
+"arms" in the order the keys are written. A run of consecutive domain keys
+(`bare`, `+.`, `*.`, `.`) merges into one domain-trie arm; each
+`geosite:`/`rule-set:` key appends a matcher arm and closes the open domain
+block. A query walks the arms top-down and the first match wins — so a
+`rule-set:` or `geosite:` key written before a domain key shadows it. Such a
+shadow is reported at load: a bare or `+.` key written after a matcher arm
+that already matches the domain it names, with different nameservers, logs
+a warning naming both keys (move the domain key above the matcher to
+override it; `*.`/`.` keys are not checked). A matcher key skipped in
+lenient mode (no geosite DB, an empty name, an unsupported prefix) adds no
+arm but still closes the open domain block, so the domain keys around it
+keep the precedence they get once it loads. Within
+one domain-trie arm the usual specificity rules decide (exact > `*.` > `.`
+at the deepest node); two keys landing on the SAME trie slot — e.g. `x` and
+`+.x`, which both write `x`'s exact slot — resolve to the document-last
+writer (mihomo `setData` overwrite). A YAML-literal duplicate key (other
+than `<<`, a merge directive the parser consumes before duplicate
+detection — two `<<:` lines in one map expand both anchors) is a
+hard parse error (`duplicate mapping key: …`): every ingest path
+(`-f`/`-t`, `--config-string`, `PUT /configs`) funnels through
+`parse_raw_yaml`, whose serde-saphyr parser rejects the document before
+the policy map is built. That parse-layer check compares integer keys by
+resolved value (`0x1F` and `31` collide though spelled differently) and
+every other scalar kind by canonical tag plus de-quoted text — untagged
+keys share the `str` tag, so `1.0` and `"1.0"` collide while `TrUe` and
+`"true"` do not; keys that get past it still fail when they
+deliver identical text to the `String`-keyed map — `1:` and `"1":` both
+arrive as `"1"` — where the tree raises its own `duplicate mapping key`
+rather than let the second entry overwrite the first. The
+first-position/last-value fold (mihomo `orderedmap.Set`) only decides
+duplicates from non-literal sources — a programmatically built map, or
+the expanded segments of one comma-mixed key. serde-saphyr expands a
+`<<:` merge key in the event
+stream: the anchor's entries append at the END of the map no matter
+where the `<<:` line is written, and an explicit key keeps its written
+position and wins over a merged same-name key — merged entries are
+therefore always the lowest-priority arms, so a merged
+`rule-set:`/`geosite:` key can never shadow an explicit domain key. The
+`<<:` line's own position carries no ordering weight. Bare-key lookups
+are case-insensitive: the query is folded before the match.
 
 Nameserver URL format: identical to M1.E-1 (`udp://`, `tcp://`, `https://`, `tls://`).
 
@@ -106,7 +153,7 @@ Field reference — `fallback-filter`:
 | `geoip` | bool | `true` | Enable GeoIP gate. If primary result IP is **not** in `geoip-code` country → trigger fallback. |
 | `geoip-code` | string | `"CN"` | Two-letter country code checked by GeoIP gate. |
 | `ipcidr` | `[]string` | `[]` | Additional IP ranges. Primary result IP in any range → trigger fallback. |
-| `domain` | `[]string` | `[]` | Domain patterns (`+.prefix` or exact). Domain match → always trigger fallback, skip primary result entirely. |
+| `domain` | `[]string` | `[]` | Domain patterns (exact, `+.`, `*.`, or `.` — same kinds as `nameserver-policy` keys). Domain match → always trigger fallback, skip primary result entirely. |
 
 **Divergences from upstream** (classified per
 [ADR-0002](../adr/0002-upstream-divergence-policy.md)):
@@ -117,7 +164,7 @@ Field reference — `fallback-filter`:
 | 2 | `dhcp://` nameserver — upstream supports | B | Warn-once at parse time; entry skipped. |
 | 3 | `fallback-filter.geoip: true` with no MMDB — upstream errors at startup | B | We treat as `geoip: false` with `warn!`. Single-resolver configs are valid without a GeoIP DB. NOT a startup error. |
 | 4 | nameserver-policy entry with no valid nameservers (all skipped) → upstream panics | A | Hard parse error: "nameserver-policy entry 'KEY' has no valid nameservers after skipping unsupported prefixes." A policy entry with zero valid nameservers silently routes the configured domain to global nameservers — a potential DNS leakage for internal/corporate domains. Fail loudly. |
-| 5 | fallback-filter `domain` patterns use the same `+.` syntax as nameserver-policy — upstream uses plain glob | — | We match: `+.google.cn` means `google.cn` and all subdomains. Consistent with nameserver-policy patterns. |
+| 5 | fallback-filter `domain` pattern syntax | — | We match upstream: entries feed `DomainSetBuilder.Insert` there, `DomainTrie::insert` here — bare/`+.`/`*.`/`.` all follow the canonical matrix. Consistent with nameserver-policy patterns. |
 
 **Upstream naming note:** upstream Go mihomo calls a similar concept `fake-ip-filter` in some contexts (for the nameserver-policy domain-bypass feature). Our `fallback-filter.domain` is the equivalent mechanism. Users grepping upstream terminology should be aware of this naming difference.
 
@@ -147,6 +194,12 @@ Note: policy nameservers and global nameservers both pass through
 fallback-filter. A domain-pattern gate in fallback-filter bypasses
 steps 3 and 4 (skips primary entirely) and goes straight to step 5.
 
+Divergence note: upstream `ipExchange` treats a policy match as terminal —
+it returns before the domain gate and the IP filter. meow's default tiers
+defer to `fallback-filter` even on a policy match (the flow above);
+`nameserver-policy-exclusive: true` restores the upstream order for
+matched domains.
+
 ### NameserverPolicy struct
 
 ```rust
@@ -156,18 +209,25 @@ pub struct PolicyEntry {
     nameservers: Vec<TokioResolver>,   // one per URL, pre-built at startup
 }
 
+enum PolicyArm {
+    // A run of consecutive domain keys merged into one trie.
+    Domains(DomainTrie<PolicyEntry>),
+    // One geosite:/rule-set: matcher closure.
+    Matcher(MatcherPolicyEntry),
+}
+
 pub struct NameserverPolicy {
-    // Exact matches: "example.com" → entry
-    exact: HashMap<String, PolicyEntry>,
-    // Wildcard matches: trie for "+.corp.internal" patterns
-    // Uses DomainTrie from meow-trie (same trie as rule matching)
-    wildcard: DomainTrie<PolicyEntry>,
+    // Document order — the lookup priority.
+    arms: Vec<PolicyArm>,
 }
 
 impl NameserverPolicy {
     pub fn lookup(&self, domain: &str) -> Option<&PolicyEntry> {
-        if let Some(e) = self.exact.get(domain) { return Some(e); }
-        self.wildcard.search(domain)
+        // First matching arm wins.
+        self.arms.iter().find_map(|arm| match arm {
+            PolicyArm::Domains(trie) => trie.search(domain),
+            PolicyArm::Matcher(m) => (m.matcher)(domain).then_some(&m.entry),
+        })
     }
 }
 ```
@@ -310,7 +370,7 @@ boilerplate of a manual `FuturesUnordered` loop.
 
 - [ ] Update `RawDns` in `raw.rs` to add `nameserver_policy` and `fallback_filter` fields.
 - [ ] Parse `nameserver-policy` entries in `dns_parser.rs`:
-      — domain key → exact or `+.` wildcard.
+      — domain key → exact (bare) or `+.`/`*.`/`.` wildcard.
       — value string OR list → Vec<String> URLs.
       — warn-once and skip unknown-prefix entries (`geosite:`, `rule-set:`).
 - [ ] Parse `fallback-filter` fields in `dns_parser.rs`.

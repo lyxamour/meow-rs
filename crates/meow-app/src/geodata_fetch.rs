@@ -1,12 +1,20 @@
-//! Geodata DB download orchestration — startup-fetch (run unconditionally
-//! when a target file is missing) and auto-update loop (periodic refresh
-//! when `geodata.auto-update: true`).
+//! Geodata DB download orchestration — the auto-update loop (periodic
+//! refresh when `geodata.auto-update: true`).
 //!
-//! Both entry points are `pub` so downstream FFI callers that build a
-//! `Tunnel` directly — bypassing `main.rs` — can wire the same behavior in
-//! without reimplementing it.
+//! Startup fetching of missing DBs lives inside `build_config`'s
+//! `ensure_geodata` (meow-config), which downloads only the databases the
+//! config actually references before the rule/parser context is built —
+//! there is no unconditional boot-time sweep here. This module owns the
+//! background refresh loop and the rebuild/republish choreography a
+//! successful refresh commits through.
+//!
+//! It also owns the retry for a referenced geosite DB that startup could
+//! not download (`missing_geosite_retry_loop`).
+//!
+//! `auto_update_loop` and `missing_geosite_retry_loop` are `pub` so
+//! downstream FFI callers that build a `Tunnel` directly — bypassing
+//! `main.rs` — can wire the same behavior in without reimplementing it.
 
-use meow_common::adapter::Proxy;
 use meow_common::logbook::{self, Level};
 use meow_config::geodata::download_and_replace;
 use meow_config::proxy_provider::ProxyProvider;
@@ -15,83 +23,8 @@ use meow_config::rule_provider::RuleProvider;
 use meow_config::GeoDataConfig;
 use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{info, warn};
-
-/// One geodata DB to consider on startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeoTarget {
-    pub label: &'static str,
-    pub path: PathBuf,
-    pub url: String,
-}
-
-/// Resolve the three geodata target paths (mmdb / asn / geosite) from `geo`,
-/// applying the project-wide defaults when an explicit path was not set.
-pub fn compute_targets(geo: &GeoDataConfig) -> [GeoTarget; 3] {
-    let mmdb = geo
-        .mmdb_path
-        .clone()
-        .unwrap_or_else(meow_config::default_geoip_path);
-    let asn = geo
-        .asn_path
-        .clone()
-        .unwrap_or_else(meow_config::default_asn_path);
-    let geosite = geo
-        .geosite_path
-        .clone()
-        .unwrap_or_else(meow_config::default_geosite_path);
-    [
-        GeoTarget {
-            label: "GeoIP MMDB",
-            path: mmdb,
-            url: geo.mmdb_url.clone(),
-        },
-        GeoTarget {
-            label: "ASN MMDB",
-            path: asn,
-            url: geo.asn_url.clone(),
-        },
-        GeoTarget {
-            label: "geosite",
-            path: geosite,
-            url: geo.geosite_url.clone(),
-        },
-    ]
-}
-
-/// Download each target whose `path` does not yet exist. Returns the list of
-/// labels that were successfully fetched (empty if nothing was missing or
-/// every fetch failed). Each target is attempted independently — one failure
-/// does not skip the others.
-pub async fn fetch_missing(
-    targets: &[GeoTarget],
-    download_proxy: Option<&Arc<dyn Proxy>>,
-) -> Vec<&'static str> {
-    let mut downloaded = Vec::new();
-    for t in targets {
-        if t.path.exists() {
-            continue;
-        }
-        info!(
-            "geodata startup-fetch: {} missing at {}, downloading",
-            t.label,
-            t.path.display()
-        );
-        match download_and_replace(&t.url, &t.path, download_proxy).await {
-            Ok(()) => downloaded.push(t.label),
-            Err(e) => {
-                warn!(
-                    "geodata startup-fetch: {} download failed: {:#}",
-                    t.label, e
-                );
-                download_failed(t.label, &e);
-            }
-        }
-    }
-    downloaded
-}
 
 /// Reparse + republish the resolver after the geo DB files changed. The
 /// raw config is unchanged, so `reconcile_dns_config`'s
@@ -122,11 +55,19 @@ pub async fn fetch_missing(
 /// Parse inputs are invariant under `update_rules` (`route.proxies` /
 /// `dialer_registry` are unchanged by it; `prior` is just the old
 /// resolver), so computing them before the rules commit is equivalent.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input the refresh \
+              republishes; bundling them would only rename the list"
+)]
 async fn republish_dns_for_geo_dbs(
     raw: &RawConfig,
     cache_dir: Option<&std::path::Path>,
     rule_providers: &std::collections::HashMap<String, Arc<RuleProvider>>,
+    running_listeners: &[meow_config::NamedListener],
+    proxy_providers: &std::collections::HashMap<String, Arc<ProxyProvider>>,
     rules: Vec<Box<dyn meow_common::rule::Rule>>,
+    sub_rules: std::collections::HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
     tunnel: &Tunnel,
     dns_server: &RwLock<Option<meow_api::routes::DnsServerHandle>>,
     label: &str,
@@ -135,11 +76,26 @@ async fn republish_dns_for_geo_dbs(
         meow_api::routes::CONFIG_MUTATION.try_lock().is_err(),
         "{label}: republish outside the CONFIG_MUTATION lane"
     );
+    let route = tunnel.route_snapshot();
+    // Same prospective-route sweep as `apply_raw_to_tunnel`: the rebuilt
+    // `sub_rules` (and the candidate's own `listeners[]` references) must
+    // not strand a running listener's forced proxy or selected block —
+    // the inbound cannot be re-pointed without a restart, so a broken
+    // dependency skips the republish rather than failing flows closed.
+    if let Err((_status, msg)) = meow_api::routes::listener_route_deps_guard(
+        running_listeners,
+        raw,
+        &route.proxies,
+        &sub_rules,
+        proxy_providers,
+    ) {
+        warn!("{label}: {msg}; NOT republishing");
+        return;
+    }
     let raw = raw.clone();
     let cache_dir = cache_dir.map(std::path::Path::to_path_buf);
     let providers = rule_providers.clone();
     let prior = tunnel.resolver();
-    let route = tunnel.route_snapshot();
     let parse = tokio::spawn(async move {
         meow_config::parse_dns_from_raw(
             &raw,
@@ -163,140 +119,41 @@ async fn republish_dns_for_geo_dbs(
     }
     let _abort_guard = AbortOnDrop(parse.abort_handle());
     let parsed = parse.await;
-    // Commits — synchronous, adjacent, no await between.
-    tunnel.update_rules(rules);
+    // Commits — synchronous, adjacent, no await between. The rebuilt
+    // `sub_rules` publish in the same route swap: a named `sub-rules:`
+    // block referencing the refreshed GEOSITE/GEOIP DB must not keep
+    // matching the pre-download table (issue #543 follow-up).
+    tunnel.update_rules_with_sub_rules(rules, sub_rules);
     match parsed {
-        Ok(Ok(dns)) => meow_api::routes::publish_dns(tunnel, dns_server, &dns).await,
+        Ok(Ok(dns)) => {
+            meow_api::routes::publish_dns(tunnel, dns_server, &dns).await;
+            // The DNS-only install path never passes through
+            // `install_resolver_everywhere`'s callers' respect-rules step,
+            // so publish the dialer here: the fresh generation's cell is
+            // empty otherwise and every rule-routed upstream dial fails
+            // closed until the next full config publish. Ordering is the
+            // contract `publish_respect_rules` documents — the rules commit
+            // above has already swapped the route table.
+            meow_api::routes::publish_respect_rules(&dns, tunnel);
+        }
         Ok(Err(e)) => warn!("{label}: dns republish skipped: {e:#}"),
         Err(e) => warn!("{label}: dns republish task failed: {e}"),
-    }
-}
-
-/// Startup-fetch entry point: download any geodata DB whose target file does
-/// not yet exist, then rebuild rules so the freshly-downloaded DBs take
-/// effect without a restart. Independent of `geodata.auto-update` — the goal
-/// is "if the file is missing when meow boots, fetch it so rules work on
-/// first run." Safe to spawn as a background task.
-///
-/// `rule_providers` must be the same shared registry `ApiServer` holds —
-/// a private `RwLock` would fork the API-visible provider set. The
-/// rebuild binds those live provider objects rather than replacing the
-/// registry, so no supervisor reconcile is needed here. `dns_server` is
-/// the shared DNS-server handle — after a DB download the resolver is
-/// reparsed and republished so `geosite:`/`rule-set:` policy matchers
-/// bind the new DB generation (issue #543).
-///
-/// `cache_dir` feeds only the post-download rebuild context (provider
-/// `path:` containment, fake-IP store base) — pass the same value startup
-/// used so a republish cannot admit paths `-t` would have rejected.
-/// Download targets come from `compute_targets` and are unaffected.
-pub async fn run_on_startup(
-    geo: GeoDataConfig,
-    tunnel: Tunnel,
-    raw_config: Arc<RwLock<RawConfig>>,
-    rule_providers: Arc<RwLock<std::collections::HashMap<String, Arc<RuleProvider>>>>,
-    // Live proxy providers — group `use:` names resolve against them;
-    // an empty map fails every `use:` group under `strict: true`.
-    proxy_providers: Arc<dashmap::DashMap<String, Arc<ProxyProvider>>>,
-    dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
-    cache_dir: Option<std::path::PathBuf>,
-) {
-    let targets = compute_targets(&geo);
-
-    let route = tunnel.route_snapshot();
-    let proxies = &route.proxies;
-    let download_proxy = meow_config::internal_http::first_named_proxy(
-        raw_config.read().proxies.as_deref(),
-        proxies,
-    );
-
-    let downloaded = fetch_missing(&targets, download_proxy.as_ref()).await;
-    if downloaded.is_empty() {
-        return;
-    }
-
-    // Serialize against config commits and rebuild from the raw committed
-    // *inside* the lane — otherwise a download finishing after a PUT could
-    // revert rules to a set built from the pre-PUT config (issue #514).
-    let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-    let raw = raw_config.read().clone();
-    // Share the tunnel's resolver slot so the rebuilt DIRECT adapter
-    // tracks later `set_resolver` swaps (issue #514).
-    let resolver = tunnel.resolver_slot();
-    let rebuild = tokio::task::spawn_blocking({
-        let cache_dir = cache_dir.clone();
-        let raw = raw.clone();
-        let rule_providers = Arc::clone(&rule_providers);
-        let proxy_providers: std::collections::HashMap<_, _> = proxy_providers
-            .iter()
-            .map(|e| (e.key().clone(), Arc::clone(e.value())))
-            .collect();
-        move || {
-            meow_config::rebuild_from_raw_with_resolver(
-                &raw,
-                Some(&resolver),
-                cache_dir.as_deref(),
-                &proxy_providers,
-                // Rules-only refresh — bind the rebuilt RULE-SET rules to
-                // the LIVE provider objects so the rebuild sees each
-                // provider's current (possibly refreshed) content rather
-                // than a fresh declaration (issue #533 review). Refreshes
-                // landing after this rebuild stay visible too: the
-                // matchers hold the same Arc<RuleProvider> objects the
-                // refresh tasks mutate (issue #553).
-                Some(rule_providers.read().clone()),
-            )
-        }
-    })
-    .await;
-    match rebuild {
-        Ok(Ok(rebuild)) => {
-            // The republish owns the commit order: DNS parse first
-            // (cancel = nothing committed), then `update_rules` and the
-            // synchronous resolver swap back to back (issue #621). The
-            // DNS parse borrows the rebuild's (live) provider map
-            // (issue #543).
-            republish_dns_for_geo_dbs(
-                &raw,
-                cache_dir.as_deref(),
-                &rebuild.rule_providers,
-                rebuild.rules,
-                &tunnel,
-                &dns_server,
-                "geodata startup-fetch",
-            )
-            .await;
-            // No registry swap or supervisor reconcile: the rebuild bound
-            // the live provider objects, so the map is unchanged and every
-            // interval task is already supervised. Known limitation:
-            // provider payloads embed geo entries parsed against the
-            // provider's load-time ctx — a DB arriving via this fetch only
-            // reaches them at the next full config commit.
-            info!("geodata startup-fetch: rules reloaded with downloaded DBs");
-            reloaded(&downloaded, "Downloaded");
-        }
-        Ok(Err(e)) => {
-            warn!(
-                "geodata startup-fetch: rule rebuild failed after download: {:#}",
-                e
-            );
-            reload_failed(&downloaded, &format!("{e:#}"));
-        }
-        Err(e) => {
-            warn!(
-                "geodata startup-fetch: rule rebuild task failed after download: {}",
-                e
-            );
-            reload_failed(&downloaded, &e.to_string());
-        }
     }
 }
 
 /// Background task that periodically re-downloads the ASN and geosite DBs
 /// when `geodata.auto-update: true`. After each successful download the DB
 /// file is atomically replaced on disk, then rules are rebuilt and the DNS
-/// resolver republished (same helper as `run_on_startup`) — all without
-/// restart. Runs forever; spawn as a background task.
+/// resolver republished — all without restart. Runs forever; spawn as a
+/// background task.
+///
+/// Only the databases the startup config actually references are refreshed:
+/// `needs` is the `GeoDataNeeds` snapshot `build_config` computes from the
+/// rule/sub-rule/provider-payload scan plus the DNS consumers (see
+/// `meow_config::geo_references`). It is a STARTUP SNAPSHOT — a later
+/// `PUT /configs` that adds a geo reference does not widen it: that
+/// rebuild downloads the newly referenced DB once if it is missing
+/// (`rebuild_from_raw_runtime`), but this loop does not refresh it.
 ///
 /// The GeoIP MMDB is intentionally NOT refreshed here — country-code → CIDR
 /// mappings change infrequently and skipping the rebuild keeps the
@@ -307,17 +164,37 @@ pub async fn run_on_startup(
 /// every `Tunnel` handle stops this loop at the next tick instead of
 /// pinning `TunnelInner` forever.
 ///
-/// See [`run_on_startup`] for the `rule_providers` / `proxy_providers` /
-/// `dns_server` sharing contract — and for `cache_dir`, which feeds only
-/// the post-download rebuild context (download targets resolve via
-/// `compute_targets` independently).
+/// `rule_providers` must be the same shared registry `ApiServer` holds —
+/// a private `RwLock` would fork the API-visible provider set; the
+/// post-download rebuild binds those live provider objects rather than
+/// replacing the registry, so no supervisor reconcile is needed here.
+/// `proxy_providers` feeds group `use:` resolution inside the rebuild —
+/// pass the live registry, an empty map fails every `use:` group under
+/// `strict: true`. `running_listeners` is the named-inbound startup
+/// snapshot (refreshes never rebind listeners): the republish refuses any
+/// rebuild that would strand a running listener's `proxy:`/`rule:`
+/// override. `dns_server` is the shared DNS-server handle — after a
+/// DB download the resolver is reparsed and republished so
+/// `geosite:`/`rule-set:` policy matchers bind the new DB generation
+/// (issue #543). `cache_dir` feeds only the post-download rebuild context
+/// (provider `path:` containment, fake-IP store base) — pass the same value
+/// startup used so a republish cannot admit paths `-t` would have rejected.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct shared registry the post-download \
+              rebuild needs; bundling them would only rename the list"
+)]
 pub async fn auto_update_loop(
     geo: GeoDataConfig,
+    needs: meow_config::GeoDataNeeds,
     tunnel: Tunnel,
     raw_config: Arc<RwLock<RawConfig>>,
     rule_providers: Arc<RwLock<std::collections::HashMap<String, Arc<RuleProvider>>>>,
-    // Same contract as `run_on_startup` — the live provider registry.
+    // The live provider registry — group `use:` names resolve against it.
     proxy_providers: Arc<dashmap::DashMap<String, Arc<ProxyProvider>>>,
+    // The running named listeners (startup snapshot — refreshes never
+    // rebind inbounds, so this stays the right dependency set).
+    running_listeners: Vec<meow_config::NamedListener>,
     dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
     cache_dir: Option<std::path::PathBuf>,
 ) {
@@ -352,10 +229,12 @@ pub async fn auto_update_loop(
 
         auto_update_tick(
             &geo,
+            needs,
             &tunnel,
             &raw_config,
             Arc::clone(&rule_providers),
             &proxy_providers,
+            &running_listeners,
             &dns_server,
             cache_dir.as_deref(),
             &asn_target,
@@ -365,46 +244,143 @@ pub async fn auto_update_loop(
     }
 }
 
-/// One auto-update round: download both DBs (each failure is logged and
-/// skipped — a partial update still commits), then serialize through the
-/// config lane to rebuild rules and republish the resolver. Split out of
+/// First and last pause between [`missing_geosite_retry_loop`] attempts.
+const GEOSITE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+const GEOSITE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Background retry for a geosite DB the startup config references but
+/// `build_config` could not download. Geosite is tolerated absent, so the
+/// build succeeds, but until the DB lands every GEOSITE rule and
+/// `geosite:` nameserver-policy key no-matches — and with
+/// `geodata.auto-update` off nothing else would fetch it. Spawn it when
+/// `config.geo_needs.geosite` holds and [`meow_config::geosite_db_present`]
+/// does not.
+///
+/// Each attempt is an `auto_update_tick` scoped to geosite, so a
+/// successful download rebuilds the rules and republishes the resolver
+/// exactly as a scheduled refresh does. Attempts back off from one minute,
+/// doubling to an hour. The loop ends once the DB is on disk — downloaded
+/// here, by the auto-update loop, or put there by the operator — or when
+/// every `Tunnel` handle is dropped (the tunnel is held weakly, as in
+/// [`auto_update_loop`]). Arguments are [`auto_update_loop`]'s.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the same shared registries `auto_update_loop` takes"
+)]
+pub async fn missing_geosite_retry_loop(
+    geo: GeoDataConfig,
+    tunnel: Tunnel,
+    raw_config: Arc<RwLock<RawConfig>>,
+    rule_providers: Arc<RwLock<std::collections::HashMap<String, Arc<RuleProvider>>>>,
+    proxy_providers: Arc<dashmap::DashMap<String, Arc<ProxyProvider>>>,
+    running_listeners: Vec<meow_config::NamedListener>,
+    dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
+    cache_dir: Option<std::path::PathBuf>,
+) {
+    let weak = tunnel.weak_inner();
+    drop(tunnel);
+    let asn_target = geo
+        .asn_path
+        .clone()
+        .unwrap_or_else(meow_config::default_asn_path);
+    let geosite_target = geo
+        .geosite_path
+        .clone()
+        .unwrap_or_else(meow_config::default_geosite_path);
+    let needs = meow_config::GeoDataNeeds {
+        geosite: true,
+        ..Default::default()
+    };
+
+    let mut delay = GEOSITE_RETRY_FIRST;
+    loop {
+        tokio::time::sleep(delay).await;
+        if meow_config::geosite_db_present(&geo) {
+            return;
+        }
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        let tunnel = Tunnel::from_inner(inner);
+        info!("geodata: retrying the geosite download startup could not complete");
+        auto_update_tick(
+            &geo,
+            needs,
+            &tunnel,
+            &raw_config,
+            Arc::clone(&rule_providers),
+            &proxy_providers,
+            &running_listeners,
+            &dns_server,
+            cache_dir.as_deref(),
+            &asn_target,
+            &geosite_target,
+        )
+        .await;
+        if meow_config::geosite_db_present(&geo) {
+            return;
+        }
+        delay = (delay * 2).min(GEOSITE_RETRY_MAX);
+    }
+}
+
+/// One auto-update round: download each DB the startup `needs` snapshot
+/// marks as referenced (each failure is logged and skipped — a partial
+/// update still commits), then serialize through the config lane to
+/// rebuild rules and republish the resolver. Split out of
 /// `auto_update_loop` so the orchestration is directly testable without
 /// driving the ticker (issue #543 review).
 #[allow(clippy::too_many_arguments)]
 async fn auto_update_tick(
     geo: &GeoDataConfig,
+    needs: meow_config::GeoDataNeeds,
     tunnel: &Tunnel,
     raw_config: &RwLock<RawConfig>,
     rule_providers: Arc<RwLock<std::collections::HashMap<String, Arc<RuleProvider>>>>,
     proxy_providers: &dashmap::DashMap<String, Arc<ProxyProvider>>,
+    running_listeners: &[meow_config::NamedListener],
     dns_server: &RwLock<Option<meow_api::routes::DnsServerHandle>>,
     cache_dir: Option<&std::path::Path>,
     asn_target: &std::path::Path,
     geosite_target: &std::path::Path,
 ) {
+    // Nothing referenced → nothing to download or rebuild. Early-return
+    // keeps an all-false `needs` (e.g. GEOIP-only configs, which the tick
+    // never refreshes) off the "all downloads failed" warn path below.
+    if !needs.asn && !needs.geosite {
+        return;
+    }
     let mut updated = Vec::new();
 
     let route = tunnel.route_snapshot();
-    let proxies = &route.proxies;
-    let download_proxy = meow_config::internal_http::first_named_proxy(
-        raw_config.read().proxies.as_deref(),
-        proxies,
+    let egress = meow_config::resolve_geodata_egress(
+        &raw_config.read(),
+        geo,
+        tunnel.mode(),
+        &route.proxies,
+        &proxy_providers
+            .iter()
+            .filter(|e| !e.value().declared_dialer_names().is_empty())
+            .map(|e| e.key().clone())
+            .collect(),
     );
 
-    if let Err(e) = download_and_replace(&geo.asn_url, asn_target, download_proxy.as_ref()).await {
-        warn!("geodata auto-update: ASN MMDB download failed: {:#}", e);
-        download_failed("ASN MMDB", &e);
-    } else {
-        updated.push("ASN MMDB");
+    if needs.asn {
+        if let Err(e) = download_and_replace(&geo.asn_url, asn_target, &egress).await {
+            warn!("geodata auto-update: ASN MMDB download failed: {:#}", e);
+            download_failed("ASN MMDB", &e);
+        } else {
+            updated.push("ASN MMDB");
+        }
     }
 
-    if let Err(e) =
-        download_and_replace(&geo.geosite_url, geosite_target, download_proxy.as_ref()).await
-    {
-        warn!("geodata auto-update: geosite download failed: {:#}", e);
-        download_failed("geosite", &e);
-    } else {
-        updated.push("geosite");
+    if needs.geosite {
+        if let Err(e) = download_and_replace(&geo.geosite_url, geosite_target, &egress).await {
+            warn!("geodata auto-update: geosite download failed: {:#}", e);
+            download_failed("geosite", &e);
+        } else {
+            updated.push("geosite");
+        }
     }
 
     if updated.is_empty() {
@@ -420,24 +396,30 @@ async fn auto_update_tick(
     // Share the tunnel's resolver slot so the rebuilt DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver = tunnel.resolver_slot();
+    // Snapshot inside the mutation lane so the rebuild resolves `use:`
+    // against the committed provider set — the same map the republish's
+    // dependency sweep checks `listeners[].proxy` against.
+    let provider_map: std::collections::HashMap<_, _> = proxy_providers
+        .iter()
+        .map(|e| (e.key().clone(), Arc::clone(e.value())))
+        .collect();
     let rebuild = tokio::task::spawn_blocking({
         let cache_dir = cache_dir.map(std::path::Path::to_path_buf);
         let raw = raw.clone();
         let rule_providers = Arc::clone(&rule_providers);
-        let proxy_providers: std::collections::HashMap<_, _> = proxy_providers
-            .iter()
-            .map(|e| (e.key().clone(), Arc::clone(e.value())))
-            .collect();
+        let provider_map = provider_map.clone();
+        let selection = tunnel.selection_backing();
         move || {
             meow_config::rebuild_from_raw_with_resolver(
                 &raw,
                 Some(&resolver),
                 cache_dir.as_deref(),
-                &proxy_providers,
+                &provider_map,
                 // Rules-only refresh — bind the rebuilt RULE-SET rules
                 // to the LIVE provider set so API/provider refreshes
                 // keep reaching them (issue #533 review).
                 Some(rule_providers.read().clone()),
+                &selection,
             )
         }
     })
@@ -453,7 +435,10 @@ async fn auto_update_tick(
                 &raw,
                 cache_dir,
                 &rebuild.rule_providers,
+                running_listeners,
+                &provider_map,
                 rebuild.rules,
+                rebuild.sub_rules,
                 tunnel,
                 dns_server,
                 "geodata auto-update",
@@ -528,92 +513,13 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn cfg_with_paths(
-        mmdb: Option<&str>,
-        asn: Option<&str>,
-        geosite: Option<&str>,
-    ) -> GeoDataConfig {
-        GeoDataConfig {
-            mmdb_path: mmdb.map(PathBuf::from),
-            asn_path: asn.map(PathBuf::from),
-            geosite_path: geosite.map(PathBuf::from),
-            mmdb_url: "https://example.test/country.mmdb".into(),
-            asn_url: "https://example.test/asn.mmdb".into(),
-            geosite_url: "https://example.test/geosite.mrs".into(),
-            ..GeoDataConfig::default()
-        }
-    }
-
-    #[test]
-    fn compute_targets_uses_explicit_paths_when_set() {
-        let cfg = cfg_with_paths(
-            Some("/tmp/explicit/country.mmdb"),
-            Some("/tmp/explicit/asn.mmdb"),
-            Some("/tmp/explicit/geosite.mrs"),
-        );
-        let t = compute_targets(&cfg);
-        assert_eq!(t[0].label, "GeoIP MMDB");
-        assert_eq!(t[0].path, PathBuf::from("/tmp/explicit/country.mmdb"));
-        assert_eq!(t[1].label, "ASN MMDB");
-        assert_eq!(t[1].path, PathBuf::from("/tmp/explicit/asn.mmdb"));
-        assert_eq!(t[2].label, "geosite");
-        assert_eq!(t[2].path, PathBuf::from("/tmp/explicit/geosite.mrs"));
-    }
-
-    #[test]
-    fn compute_targets_falls_back_to_defaults_when_unset() {
-        let cfg = cfg_with_paths(None, None, None);
-        let t = compute_targets(&cfg);
-        // Defaults are project-defined; we just assert non-empty + matching
-        // file basenames so the test isn't tied to the user's home dir.
-        assert_eq!(t[0].path, meow_config::default_geoip_path());
-        assert_eq!(t[1].path, meow_config::default_asn_path());
-        assert_eq!(t[2].path, meow_config::default_geosite_path());
-    }
-
-    #[test]
-    fn compute_targets_carries_urls() {
-        let cfg = cfg_with_paths(None, None, None);
-        let t = compute_targets(&cfg);
-        assert_eq!(t[0].url, "https://example.test/country.mmdb");
-        assert_eq!(t[1].url, "https://example.test/asn.mmdb");
-        assert_eq!(t[2].url, "https://example.test/geosite.mrs");
-    }
-
-    #[tokio::test]
-    async fn fetch_missing_skips_existing_files() {
-        // All three targets point at files that already exist → returns empty
-        // and never touches the network (the URLs are unreachable).
-        let dir = tempfile::tempdir().unwrap();
-        let mmdb = dir.path().join("country.mmdb");
-        let asn = dir.path().join("asn.mmdb");
-        let geosite = dir.path().join("geosite.mrs");
-        std::fs::write(&mmdb, b"existing-mmdb").unwrap();
-        std::fs::write(&asn, b"existing-asn").unwrap();
-        std::fs::write(&geosite, b"existing-geosite").unwrap();
-
-        let cfg = cfg_with_paths(
-            Some(mmdb.to_str().unwrap()),
-            Some(asn.to_str().unwrap()),
-            Some(geosite.to_str().unwrap()),
-        );
-        let targets = compute_targets(&cfg);
-        let downloaded = fetch_missing(&targets, None).await;
-        assert!(
-            downloaded.is_empty(),
-            "no file is missing → no download attempt"
-        );
-        // Files are unchanged.
-        assert_eq!(std::fs::read(&mmdb).unwrap(), b"existing-mmdb");
-    }
-
     /// Issue #543 — after the geo DB files change, the resolver must be
     /// republished even though the raw config is unchanged
     /// (`dns_inputs_equal` would call it a no-op). Observable as a new
     /// resolver generation on the tunnel.
     #[tokio::test]
     async fn republish_dns_for_geo_dbs_swaps_resolver_generation() {
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n",
         )
         .unwrap();
@@ -634,6 +540,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -646,7 +553,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -663,13 +573,106 @@ mod tests {
         meow_common::clear_host_resolver();
     }
 
+    /// The DNS-only install path must fill the new generation's
+    /// respect-rules cell too: before the fix a geo-DB refresh left every
+    /// rule-routed upstream dial failing closed ("not been installed yet")
+    /// until the next full config publish.
+    #[tokio::test]
+    async fn republish_dns_for_geo_dbs_publishes_the_respect_rules_dialer() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver:
+    - 127.0.0.1
+  proxy-server-nameserver:
+    - 127.0.0.1
+rules:
+  - MATCH,DIRECT
+",
+        )
+        .unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let dir = tempfile::tempdir().unwrap();
+        let rebuild = meow_config::rebuild_from_raw_with_resolver(
+            &raw,
+            Some(&tunnel.resolver_slot()),
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &tunnel.selection_backing(),
+        )
+        .unwrap();
+        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
+            Arc::new(RwLock::new(None));
+
+        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        republish_dns_for_geo_dbs(
+            &raw,
+            Some(dir.path()),
+            &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
+            rebuild.rules,
+            rebuild.sub_rules,
+            &tunnel,
+            &dns_server,
+            "test",
+        )
+        .await;
+
+        // The republished generation's rule-routed upstream must reach the
+        // rule scan: MATCH,REJECT refuses the dial itself, so the short
+        // error chain proves the dialer was published — an empty cell would
+        // fail with "has not been installed yet" before any rule ran.
+        let resolver = tunnel.resolver();
+        let client = &resolver.main_nameservers()[0];
+        let proxy = client.proxy().expect("rule-routed upstream");
+        let metadata = meow_common::Metadata {
+            network: meow_common::Network::Udp,
+            host: "127.0.0.1".into(),
+            dst_ip: Some("127.0.0.1".parse().unwrap()),
+            dst_port: 53,
+            ..Default::default()
+        };
+        // A filled cell reaches the rule scan: MATCH,DIRECT dials a real
+        // (unbound, offline-safe) UDP socket. An empty cell fails before any
+        // of that with "has not been installed yet". No reads here — an
+        // unanswered socket would pend forever.
+        let err = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            proxy.dial_udp(&metadata),
+        )
+        .await
+        {
+            Ok(Ok(_conn)) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("dial timed out".to_string()),
+        };
+        if let Some(err) = err {
+            assert!(
+                !err.contains("has not been installed yet"),
+                "the geo-DB republish left the respect-rules cell empty: {err}"
+            );
+        }
+        meow_common::clear_host_resolver();
+    }
+
     /// Issue #543 — the republish must reach a RUNNING standalone DNS
     /// server: `publish_dns` writes the rebuilt resolver into the
     /// handle's shared slot so the live `dns.listen` socket serves the
     /// new generation without a rebind.
     #[tokio::test]
     async fn republish_dns_for_geo_dbs_swaps_live_server_slot() {
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  listen: 127.0.0.1:0\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n",
         )
         .unwrap();
@@ -689,6 +692,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
 
@@ -708,6 +712,7 @@ mod tests {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 task: tokio::spawn(std::future::pending::<()>()),
                 resolver_slot: Arc::clone(&slot),
+                socket: None,
             })));
 
         // Production callers hold the lane; the debug_assert in
@@ -717,7 +722,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -725,11 +733,11 @@ mod tests {
         .await;
 
         assert!(
-            !Arc::ptr_eq(&stale, &slot.read()),
+            !Arc::ptr_eq(&stale, &slot.read().resolver),
             "the running server's slot must leave the stale generation"
         );
         assert!(
-            Arc::ptr_eq(&slot.read(), &tunnel.resolver()),
+            Arc::ptr_eq(&slot.read().resolver, &tunnel.resolver()),
             "server slot and tunnel must hold the same rebuilt resolver"
         );
         meow_common::clear_host_resolver();
@@ -758,7 +766,7 @@ mod tests {
         )
         .unwrap();
 
-        let raw: RawConfig = serde_yaml::from_str(&format!(
+        let raw: RawConfig = serde_saphyr::from_str(&format!(
             "geodata:\n  geosite-path: '{}'\n\
              dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  \
              nameserver-policy:\n    \"geosite:testcat\": rcode://name_error\n\
@@ -806,6 +814,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -817,7 +826,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -841,7 +853,7 @@ mod tests {
     /// (`rule-set:gone` has no declared provider → deterministic `Err`).
     #[tokio::test]
     async fn republish_dns_for_geo_dbs_parse_failure_keeps_resolver() {
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  \
              nameserver-policy:\n    \"rule-set:gone\": rcode://success\n\
              rules:\n  - MATCH,DIRECT\n",
@@ -864,6 +876,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -876,7 +889,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -895,7 +911,7 @@ mod tests {
     #[tokio::test]
     async fn republish_dns_for_geo_dbs_preserves_fake_ip_pool() {
         let dir = tempfile::tempdir().unwrap();
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  \
              fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - rcode://success\n\
              rules:\n  - MATCH,DIRECT\n",
@@ -927,6 +943,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -938,7 +955,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -953,6 +973,78 @@ mod tests {
         meow_common::clear_host_resolver();
     }
 
+    /// A running listener's `rule:`/`proxy:` override must keep resolving
+    /// through the republished route — the same prospective sweep
+    /// `apply_raw_to_tunnel` runs. A rebuild that would strand it skips
+    /// the republish entirely: rules AND resolver keep the running
+    /// generations (the republish's two commits stay atomic).
+    #[tokio::test]
+    async fn republish_dns_for_geo_dbs_refuses_to_strand_a_running_listener() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let before = tunnel.resolver();
+        let before_route = tunnel.route_snapshot();
+        let dir = tempfile::tempdir().unwrap();
+        // The rebuild has no `blk` block — the running listener still
+        // selects it.
+        let rebuild = meow_config::rebuild_from_raw_with_resolver(
+            &raw,
+            Some(&tunnel.resolver_slot()),
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &tunnel.selection_backing(),
+        )
+        .unwrap();
+        assert!(!rebuild.sub_rules.contains_key("blk"));
+        let running = vec![meow_config::NamedListener {
+            name: "nl".into(),
+            spec: meow_config::ListenerSpec::Mixed,
+            port: 0,
+            listen: "127.0.0.1".into(),
+            max_connections: 0,
+            route_override: meow_common::InboundRouteOverride::new(None, Some("blk")),
+            routing_mark: None,
+        }];
+        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
+            Arc::new(RwLock::new(None));
+        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        republish_dns_for_geo_dbs(
+            &raw,
+            Some(dir.path()),
+            &rebuild.rule_providers,
+            &running,
+            &HashMap::new(),
+            rebuild.rules,
+            rebuild.sub_rules,
+            &tunnel,
+            &dns_server,
+            "test",
+        )
+        .await;
+
+        assert!(
+            Arc::ptr_eq(&before, &tunnel.resolver()),
+            "a stranded dependency must keep the running resolver"
+        );
+        assert!(
+            Arc::ptr_eq(&before_route, &tunnel.route_snapshot()),
+            "a stranded dependency must keep the running route table"
+        );
+        meow_common::clear_host_resolver();
+    }
+
     /// `#name` upstreams must bind the LIVE route's proxies — a rules-only
     /// rebuild publishes into a transient `ProxyRegistry` that
     /// `update_rules` never installs, so adapters captured from
@@ -963,7 +1055,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Both proxies are `type: direct` so the chained dial completes a
         // real loopback TCP connection when the front hop resolves.
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  nameserver:\n    - \"tcp://127.0.0.1:9#chained\"\n\
              proxies:\n  - {name: hop, type: direct}\n  \
              - {name: chained, type: direct, dialer-proxy: hop}\n\
@@ -979,6 +1071,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &meow_proxy::SelectionBacking::unpersisted(),
         )
         .unwrap();
         let before_dns = meow_config::parse_dns_from_raw(
@@ -996,6 +1089,7 @@ mod tests {
         tunnel.update_routing(
             committed.proxies,
             committed.rules,
+            committed.sub_rules,
             committed.dialer_registry,
         );
 
@@ -1007,6 +1101,7 @@ mod tests {
             Some(dir.path()),
             &HashMap::new(),
             None,
+            &tunnel.selection_backing(),
         )
         .unwrap();
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
@@ -1018,7 +1113,10 @@ mod tests {
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
             rebuild.rules,
+            rebuild.sub_rules,
             &tunnel,
             &dns_server,
             "test",
@@ -1052,6 +1150,26 @@ mod tests {
             .await
             .expect("the republished resolver's #chained adapter must resolve its front hop");
         meow_common::clear_host_resolver();
+    }
+
+    /// mihomo's flat `geo-auto-update` / `geo-update-interval` spellings
+    /// feed the same resolved `GeoDataConfig` the `auto_update_loop`
+    /// spawn gate consumes — an alias alone enables the periodic path.
+    #[test]
+    fn flat_geo_alias_enables_the_periodic_schedule() {
+        let raw: RawConfig =
+            serde_saphyr::from_str("geo-auto-update: true\ngeo-update-interval: 6\n").unwrap();
+        let geo = meow_config::geodata::parse_geodata(&raw).unwrap();
+        assert!(geo.auto_update);
+        assert_eq!(geo.auto_update_interval, 6);
+
+        // An explicit nested `auto-update: false` still shadows the flat
+        // `true`, so the gate stays off.
+        let raw: RawConfig =
+            serde_saphyr::from_str("geo-auto-update: true\ngeodata:\n  auto-update: false\n")
+                .unwrap();
+        let geo = meow_config::geodata::parse_geodata(&raw).unwrap();
+        assert!(!geo.auto_update);
     }
 
     /// Issue #543 — the periodic tick itself (not just the startup path)
@@ -1114,7 +1232,7 @@ mod tests {
         .unwrap();
         let asn_target = dir.path().join("asn.mmdb");
 
-        let raw: RawConfig = serde_yaml::from_str(&format!(
+        let raw: RawConfig = serde_saphyr::from_str(&format!(
             "geodata:\n  geosite-path: '{}'\n\
              dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  \
              nameserver-policy:\n    \"geosite:testcat\": rcode://name_error\n\
@@ -1157,10 +1275,19 @@ mod tests {
 
         auto_update_tick(
             &geo,
+            // The raw's nameserver-policy references geosite — and the
+            // unreachable ASN URL is exercised as a tolerated partial
+            // failure, so mark both.
+            meow_config::GeoDataNeeds {
+                asn: true,
+                geosite: true,
+                ..meow_config::GeoDataNeeds::default()
+            },
             &tunnel,
             &RwLock::new(raw),
             Arc::new(RwLock::new(HashMap::new())),
             &dashmap::DashMap::new(),
+            &[],
             &dns_server,
             Some(dir.path()),
             &asn_target,
@@ -1184,6 +1311,256 @@ mod tests {
             "after the tick the geosite policy must answer via its upstream"
         );
         meow_common::clear_host_resolver();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Serve `body` to every accepted connection until `stop` flips —
+    /// returns the bound address plus a hit counter so "the tick did NOT
+    /// dial this URL" is directly observable.
+    fn spawn_body_server(
+        body: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn({
+            let hits = Arc::clone(&hits);
+            let stop = Arc::clone(&stop);
+            move || {
+                use std::io::{Read, Write};
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = [0_u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(body);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        (addr, hits, stop)
+    }
+
+    /// The tick refreshes only the DBs the startup `needs` snapshot marks
+    /// referenced — a `false` flag must not even dial that DB's URL
+    /// (observable: zero hits on its origin, no file on disk) while the
+    /// referenced sibling is downloaded and replaced.
+    #[tokio::test]
+    async fn auto_update_tick_downloads_only_referenced_dbs() {
+        let (asn_addr, asn_hits, asn_stop) = spawn_body_server(b"asn");
+        let v2 =
+            meow_rules::mrs_parser::write_geosite_mrs(&meow_rules::mrs_parser::GeositePayload {
+                categories: vec![("testcat".to_string(), vec!["hit.example".to_string()])],
+            })
+            .unwrap();
+        let (geosite_addr, geosite_hits, geosite_stop) = spawn_body_server(v2.clone().leak());
+        let dir = tempfile::tempdir().unwrap();
+        let asn_target = dir.path().join("asn.mmdb");
+        let geosite_path = dir.path().join("geosite.mrs");
+        // v1 on disk, so the referenced download is a replacement.
+        let v1 = meow_rules::mrs_parser::GeositePayload {
+            categories: vec![("testcat".to_string(), vec![])],
+        };
+        std::fs::write(
+            &geosite_path,
+            meow_rules::mrs_parser::write_geosite_mrs(&v1).unwrap(),
+        )
+        .unwrap();
+
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n\
+             rules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let geo = GeoDataConfig {
+            asn_url: format!("http://{asn_addr}/asn.mmdb"),
+            geosite_url: format!("http://{geosite_addr}/geosite.mrs"),
+            geosite_path: Some(geosite_path.clone()),
+            ..GeoDataConfig::default()
+        };
+        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
+            Arc::new(RwLock::new(None));
+
+        auto_update_tick(
+            &geo,
+            // ASN is NOT referenced — its reachable URL must not be dialed.
+            meow_config::GeoDataNeeds {
+                geosite: true,
+                ..meow_config::GeoDataNeeds::default()
+            },
+            &tunnel,
+            &RwLock::new(raw),
+            Arc::new(RwLock::new(HashMap::new())),
+            &dashmap::DashMap::new(),
+            &[],
+            &dns_server,
+            Some(dir.path()),
+            &asn_target,
+            &geosite_path,
+        )
+        .await;
+
+        assert_eq!(
+            asn_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an unreferenced DB's URL must not be dialed"
+        );
+        assert!(!asn_target.exists(), "no ASN file may be written");
+        assert_eq!(
+            geosite_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the referenced DB is fetched once"
+        );
+        assert_eq!(
+            std::fs::read(&geosite_path).unwrap(),
+            v2,
+            "the referenced DB is replaced with the served generation"
+        );
+        asn_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        geosite_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A referenced geosite DB missing after startup is retried in the
+    /// background: the first attempt (one minute in, on the paused clock)
+    /// downloads it, and the loop then ends on its own.
+    #[tokio::test(start_paused = true)]
+    async fn missing_geosite_retry_loop_downloads_then_stops() {
+        let body =
+            meow_rules::mrs_parser::write_geosite_mrs(&meow_rules::mrs_parser::GeositePayload {
+                categories: vec![("testcat".to_string(), vec!["hit.example".to_string()])],
+            })
+            .unwrap();
+        let (addr, hits, stop) = spawn_body_server(body.clone().leak());
+        let dir = tempfile::tempdir().unwrap();
+        let geosite_path = dir.path().join("geosite.mrs");
+        let raw: RawConfig = serde_saphyr::from_str("rules:\n  - MATCH,DIRECT\n").unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let geo = GeoDataConfig {
+            geosite_url: format!("http://{addr}/geosite.mrs"),
+            geosite_path: Some(geosite_path.clone()),
+            ..GeoDataConfig::default()
+        };
+        assert!(!meow_config::geosite_db_present(&geo));
+
+        // Skip the first back-off on the paused clock, then let the
+        // download's real socket I/O run on the real one.
+        let retry = tokio::spawn(missing_geosite_retry_loop(
+            geo,
+            tunnel.clone(),
+            Arc::new(RwLock::new(raw)),
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(dashmap::DashMap::new()),
+            vec![],
+            Arc::new(RwLock::new(None)),
+            Some(dir.path().to_path_buf()),
+        ));
+        // Let the loop reach its first sleep before moving the clock.
+        tokio::task::yield_now().await;
+        tokio::time::advance(GEOSITE_RETRY_FIRST).await;
+        tokio::time::resume();
+        tokio::time::timeout(std::time::Duration::from_secs(10), retry)
+            .await
+            .expect("the loop ends once the DB is on disk")
+            .unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&geosite_path).unwrap(), body);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// An all-false `needs` snapshot (e.g. a GEOIP-only config — the tick
+    /// never refreshes the MMDB) returns before any download attempt and
+    /// before the rebuild/warn path.
+    #[tokio::test]
+    async fn auto_update_tick_all_false_needs_is_a_noop() {
+        let (addr, hits, stop) = spawn_body_server(b"x");
+        let dir = tempfile::tempdir().unwrap();
+        let asn_target = dir.path().join("asn.mmdb");
+        let geosite_target = dir.path().join("geosite.mrs");
+
+        let raw: RawConfig = serde_saphyr::from_str("rules:\n  - GEOIP,CN,DIRECT\n").unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let before = tunnel.resolver();
+        let geo = GeoDataConfig {
+            asn_url: format!("http://{addr}/asn.mmdb"),
+            geosite_url: format!("http://{addr}/geosite.mrs"),
+            ..GeoDataConfig::default()
+        };
+        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
+            Arc::new(RwLock::new(None));
+
+        auto_update_tick(
+            &geo,
+            meow_config::GeoDataNeeds::default(), // all false
+            &tunnel,
+            &RwLock::new(raw),
+            Arc::new(RwLock::new(HashMap::new())),
+            &dashmap::DashMap::new(),
+            &[],
+            &dns_server,
+            Some(dir.path()),
+            &asn_target,
+            &geosite_target,
+        )
+        .await;
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "all-false needs must return before any download"
+        );
+        assert!(!asn_target.exists() && !geosite_target.exists());
+        assert!(
+            Arc::ptr_eq(&before, &tunnel.resolver()),
+            "no rebuild → resolver generation unchanged"
+        );
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }

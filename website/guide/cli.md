@@ -1,7 +1,8 @@
 # CLI & Service
 
 meow-rs is a single binary. Day to day you run it with a config path; for unattended
-operation you install it as a system service.
+operation you install it as a system service. To control it while it runs, use
+[meow-cli](./meow-cli).
 
 ## Command-line flags
 
@@ -15,6 +16,7 @@ meow [OPTIONS] [COMMAND]
 | `--config-string <B64>` | Base64-encoded YAML config; replaces `-f` as the source entirely (mihomo compat). No backing file exists: `POST /api/config/save` is refused, subscription changes apply in memory only (add/refresh report `"persisted": false`), and `meow install` rejects the combination — a service unit must point at a real `-f` file |
 | `-d, --directory <DIR>` | Home directory for resource discovery (geodata, caches); relative config paths resolve under it |
 | `-t, --test` | Validate the config and exit without starting — performs no network access (validates `--config-string` when given) |
+| `--secret-file <PATH>` | Read the controller secret from a private file containing a single line of printable ASCII without trailing spaces. Overrides the YAML `secret` and conflicts with `--secret` |
 
 ```bash
 # build, validate, run
@@ -80,10 +82,26 @@ Installs the `meow` service (LocalSystem). Wintun TUN / `tun:` needs that elevat
 Official Windows zips ship `wintun.dll` beside the executable; if it is missing
 the official DLL embedded in `meow.exe` is extracted on first TUN start.
 
+## Convert a rule-set
+
+```bash
+meow convert-ruleset domain mrs geosite-ru.mrs            # -> geosite-ru.txt
+meow convert-ruleset ipcidr mrs geoip-ru.mrs out/ru.txt
+```
+
+As mihomo's `convert-ruleset`, for the `.mrs` → text direction: an upstream
+`domain` or `ipcidr` `.mrs` becomes one entry per line in the same compacted
+form mihomo writes — a domain stored with both its apex and its subdomains
+comes out as a single `+.domain` line, a suffix-only entry stays `.domain`,
+and `ipcidr` ranges split into aligned CIDRs. The output is written whole
+or not at all; a `.txt` source needs an explicit target. Stored keys that
+aren't valid UTF-8 (a corrupt set, not an IDN — punycode/Unicode entries
+decode fine) are skipped and reported as a warning with the count.
+
 ## Hot reload
 
-You don't have to restart to apply config changes. The REST API can reload the whole file
-in place:
+The REST API can reload the configuration in place. Applying a change to the controller
+secret requires a restart.
 
 ```bash
 curl -X PUT 'http://127.0.0.1:9090/configs' \

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network};
-use meow_tunnel::{ResolvedTarget, Tunnel, TunnelInner};
+use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel, TunnelInner, UsingProxy};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio::io::AsyncReadExt;
@@ -97,11 +97,29 @@ pub async fn handle_udp_associate(
     requested_ip: Option<IpAddr>,
     requested_port: u16,
     inbound: &Metadata,
+    routing_mark: Option<u32>,
 ) -> io::Result<()> {
     // Bind the relay on the same local IP the client reached us on, so the
     // address we hand back is reachable by the client.
     let local_ip = control.local_addr()?.ip();
     let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+    // `listeners[].routing-mark` — the relay binds per association, so the
+    // listen socket's mark cannot reach it; apply before the reply goes
+    // out so every relayed datagram carries it. Same failure contract as
+    // the listen-socket mark: an association that would silently evade
+    // the declared policy routing must not run.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    if let Some(mark) = routing_mark {
+        use std::os::fd::AsRawFd;
+        meow_common::set_listener_socket_mark(relay.as_raw_fd(), mark).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("routing-mark {mark}: {e} (SO_MARK needs CAP_NET_ADMIN)"),
+            )
+        })?;
+    }
+    #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+    let _ = routing_mark;
     let bnd = relay.local_addr()?;
 
     write_associate_reply(&mut control, bnd).await?;
@@ -228,6 +246,13 @@ fn handle_client_datagram(
     }
     let host = Metadata::lower_host(&host);
     let payload = &datagram[data_off..];
+    // The destination the client claimed, captured before
+    // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
+    // flow committed to a `type: dns` leaf echoes this address as the
+    // reply source, never a resolved replacement (issue #974).
+    let claimed = dst_ip
+        .or_else(|| metadata_ip_literal(&host))
+        .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
 
     // Provisional session key — identical to the post-pipeline key for
     // every input that survives `pre_handle_metadata` unchanged: `dst_ip`
@@ -266,6 +291,10 @@ fn handle_client_datagram(
         in_name: inbound.in_name.clone(),
         in_port: inbound.in_port,
         in_user: inbound.in_user.clone(),
+        // The named listener's `proxy:`/`rule:` override — stamped onto
+        // the handshake's inbound tag by the caller, carried here so the
+        // association's flows route through it too.
+        special_route: inbound.special_route.clone(),
         ..Default::default()
     };
 
@@ -314,6 +343,7 @@ fn handle_client_datagram(
         key,
         client,
         metadata,
+        claimed,
         SmallVec::from_slice(payload),
     )
 }
@@ -385,6 +415,10 @@ fn deliver_to_existing(
 /// Insert a new session for `key` whose task performs resolution, routing,
 /// `dial_udp`, and the ordered client→upstream write loop off the read loop.
 /// `first` is the payload that triggered the session (already copied).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "moved state: session identity, the client endpoint and the claimed destination are all computed on the loop where the NAT table lives"
+)]
 fn start_session(
     inner: &Arc<TunnelInner>,
     relay: &Arc<UdpSocket>,
@@ -392,6 +426,7 @@ fn start_session(
     key: SessionKey,
     client: SocketAddr,
     metadata: Metadata,
+    claimed: Option<SocketAddr>,
     first: SmallVec<[u8; 1500]>,
 ) -> Result<(), String> {
     // Capacity bound: a unique-destination flood must not grow the table
@@ -410,6 +445,7 @@ fn start_session(
         Arc::clone(inner),
         Arc::clone(relay),
         metadata,
+        claimed,
         client,
         rx,
         Arc::clone(&last_activity_ms),
@@ -451,11 +487,18 @@ fn evict_for_admission(nat: &mut HashMap<SessionKey, Session>) {
 /// One destination's outbound session: resolve → route → `dial_udp`, then
 /// write queued client datagrams in order while a reply task pumps
 /// server→client traffic back. Exiting for any reason marks `dead` so the
-/// next datagram re-establishes (issue #514).
+/// next datagram re-establishes (issue #514). `claimed` is the pre-resolution
+/// socket form of the request — a `type: dns`-committed flow echoes it as
+/// the reply source verbatim (issue #974).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "session state: the tunnel, relay socket, metadata, claimed destination, client endpoint and the NAT bookkeeping are all moved in, not computed here"
+)]
 async fn run_session(
     inner: Arc<TunnelInner>,
     relay: Arc<UdpSocket>,
     mut metadata: Metadata,
+    claimed: Option<SocketAddr>,
     client: SocketAddr,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
     last_activity_ms: Arc<AtomicU>,
@@ -481,42 +524,55 @@ async fn run_session(
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): the writer
-        // needs a resolved dst_ip regardless of what the rules demand.
+        // UDP keeps the eager pre_resolve (no lazy enrichment): transports
+        // dial `dst_ip` regardless of what the rules demand.
         inner.pre_resolve(&mut metadata).await;
-        if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
-            metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
-        }
-        let Some(dst_ip) = metadata.dst_ip else {
-            return Err(format!(
-                "dst_ip not resolved for {}",
-                metadata.remote_address()
-            ));
-        };
-        let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
+        let probed = inner.resolve_udp_dst(&mut metadata).await;
 
         // Client UDP follows the configured routing policy, including port 53.
         // `_route` pins this generation's dialer registry across `dial_udp`
-        // (issue #533 review).
+        // (issue #533 review). A `resolve_udp_dst` probe already produced
+        // the committed decision — use it so the direct-nameserver verdict
+        // and the route agree (issue #974).
+        let resolved = match probed {
+            Some(target) => Some(target),
+            None => inner.resolve_proxy_flow(&mut metadata).await,
+        };
         let Some(ResolvedTarget {
             adapter: proxy,
             rule_name,
             rule_payload,
             route: _route,
-        }) = inner.resolve_proxy(&metadata).await
+        }) = resolved
         else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
         };
+        // A `type: dns` leaf never contacts the destination — its conn only
+        // echoes this addr back as the reply source, so mandatory
+        // pre-resolution must not gate it and the CLAIMED destination is
+        // what gets stamped (a fake-IP flow's recovered host must not
+        // rewrite replies to the resolved IP). Transports keep requiring
+        // `dst_ip` — they actually dial it (issue #974 review).
+        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
+            metadata.dns_udp_dst(claimed)
+        } else {
+            let Some(dst_ip) = metadata.dst_ip else {
+                return Err(format!(
+                    "dst_ip not resolved for {}",
+                    metadata.remote_address()
+                ));
+            };
+            SocketAddr::new(dst_ip, metadata.dst_port)
+        };
         info!(
-            "UDP {} --> {} match {}({}) using {}",
+            "UDP {} --> {} match {} using {}",
             client,
             metadata.remote_address(),
-            rule_name,
-            rule_payload,
-            proxy.name()
+            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+            UsingProxy::new(proxy.as_ref(), &metadata)
         );
 
         let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
@@ -571,39 +627,74 @@ async fn run_session(
     });
     let _reply_guard = AbortOnDrop(reply_task.abort_handle());
 
-    // Writer loop: drain the queue in FIFO order until the session is
-    // evicted (all senders gone), the upstream write fails, or the reply
-    // reader dies (one-way conn — re-dial on next datagram, issue #514).
-    loop {
-        tokio::select! {
-            queued = rx.recv() => match queued {
-                Some(payload) => {
-                    if let Err(e) = conn.write_packet(&payload, &dst_addr).await {
-                        debug!("SOCKS5 UDP session to {dst_addr}: upstream write: {e}");
-                        return;
-                    }
-                    last_activity_ms.store(
-                        monotonic_ms() as meow_common::atomic::Uint,
-                        Ordering::Relaxed,
+    // The writer owns the send side. Selecting on the whole future (rather
+    // than awaiting write_packet inside the select! arms) ensures that a
+    // pending write is cancelled — and the poisoned conn is closed — when
+    // either external condition fires first. Any payloads still queued in
+    // `rx` are discarded along with the session; UDP callers retry on the
+    // next datagram. The reader owns its read future across writes,
+    // including reads of partially consumed stream frames.
+    let writer = async {
+        loop {
+            match rx.recv().await {
+                None => {
+                    // All senders dropped — session evicted from the NAT
+                    // table. Normal exit; no re-dial needed.
+                    debug!(
+                        "SOCKS5 UDP session to {dst_addr}: sender queue closed; session evicted"
                     );
+                    break;
                 }
-                None => return, // all senders dropped — session evicted
-            },
-            done = &mut reply_task => {
-                let reason = match done {
-                    Ok(()) => "reply reader exited".to_string(),
-                    Err(e) => format!("reply reader task: {e}"),
-                };
-                debug!("SOCKS5 UDP session to {dst_addr}: {reason}; next datagram re-dials");
-                return;
-            }
-            () = flush.flushed() => {
-                debug!("SOCKS5 UDP session to {dst_addr}: outbound sessions flushed; next datagram re-dials");
-                let _ = conn.close();
-                return;
+                Some(payload) => match conn.write_packet(&payload, &dst_addr).await {
+                    Ok(n) if n == payload.len() => {
+                        last_activity_ms.store(
+                            monotonic_ms() as meow_common::atomic::Uint,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    Ok(n) => {
+                        // Short writes are not expected from any current
+                        // ProxyPacketConn implementation (datagram
+                        // semantics: the frame is either accepted whole or
+                        // rejected), but the trait contract allows it.
+                        // Retire the session; the next datagram re-dials.
+                        debug!(
+                            "SOCKS5 UDP session to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
+                            payload.len()
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        debug!("SOCKS5 UDP session to {dst_addr}: upstream write: {e}; next datagram re-dials");
+                        break;
+                    }
+                },
             }
         }
+    };
+    // No `biased;`: flush and reply_task failures are equally urgent and
+    // neither should starve the other. The writer arm completes naturally
+    // once the queue drains or a write error/short-write retires it.
+    tokio::select! {
+        () = flush.flushed() => {
+            debug!("SOCKS5 UDP session to {dst_addr}: outbound sessions flushed; next datagram re-dials");
+        }
+        done = &mut reply_task => {
+            let reason = match done {
+                Ok(()) => "reply reader exited".to_string(),
+                Err(e) => format!("reply reader task: {e}"),
+            };
+            debug!("SOCKS5 UDP session to {dst_addr}: {reason}; next datagram re-dials");
+        }
+        () = writer => {}
     }
+    // Close the conn regardless of which arm fired. If the writer arm was
+    // cancelled mid-write, stream-framed conns (snell, vless, trojan, …)
+    // have already set their `poisoned` flag via `PoisonOnIncomplete`, so
+    // subsequent reads from the reply task fail fast; `close` then tears
+    // down the socket. `_reply_guard` (AbortOnDrop) aborts the reply task
+    // after this point.
+    let _ = conn.close();
 }
 
 /// Write the `CMD UDP ASSOCIATE` success reply carrying the relay endpoint.
@@ -663,8 +754,14 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
                 return Err("truncated domain UDP request".into());
             }
             let host = std::str::from_utf8(&buf[pos..pos + dlen])
-                .map_err(|_| "non-utf8 domain".to_string())?
-                .to_string();
+                .map_err(|_| "non-utf8 domain".to_string())?;
+            // A name the rules match differently from how a peer parses
+            // it (`a@evil.com`, `evil.com/x`) is dropped here, before it
+            // can claim the association or spawn a session (issue #734).
+            if !meow_common::is_valid_host(host) {
+                return Err(format!("domain {host:?} is not a hostname"));
+            }
+            let host = host.to_string();
             pos += dlen;
             (None, host)
         }
@@ -705,18 +802,43 @@ mod tests {
 
     struct DeadReadConn;
 
-    /// Reply reader that parks forever — keeps the session alive so tests
-    /// can assert identity (`Arc::ptr_eq` on `dead`) instead of tolerating
-    /// the re-dial a dead conn legitimately triggers.
-    struct ParkedReadConn;
+    /// Control the two halves of a mock packet connection independently.
+    #[derive(Default)]
+    struct PacketGates {
+        reading: tokio::sync::Notify,
+        complete_reply: tokio::sync::Notify,
+        reads: std::sync::atomic::AtomicUsize,
+        writing: tokio::sync::Notify,
+        complete_write: tokio::sync::Notify,
+        reader_exit: tokio::sync::Notify,
+        short_write: tokio::sync::Notify,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    struct ParkedReadConn(Arc<PacketGates>);
 
     #[async_trait::async_trait]
     impl meow_common::ProxyPacketConn for ParkedReadConn {
-        async fn read_packet(&self, _buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-            std::future::pending().await
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            // Stand in for a stream-framed reader that has consumed one byte.
+            self.0.reads.fetch_add(1, Ordering::Relaxed);
+            buf[0] = b'a';
+            self.0.reading.notify_one();
+            tokio::select! {
+                () = self.0.reader_exit.notified() => Err(meow_common::MeowError::Proxy("reader stopped".into())),
+                () = self.0.complete_reply.notified() => {
+                    buf[1] = b'b';
+                    Ok((2, "127.0.0.1:81".parse().unwrap()))
+                }
+            }
         }
         async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
-            Ok(buf.len())
+            self.0.writes.fetch_add(1, Ordering::Relaxed);
+            self.0.writing.notify_one();
+            tokio::select! {
+                () = self.0.short_write.notified() => Ok(1),
+                () = self.0.complete_write.notified() => Ok(buf.len()),
+            }
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             Ok("127.0.0.1:0".parse().unwrap())
@@ -728,6 +850,7 @@ mod tests {
 
     /// Proxy whose sessions stay alive — dial once, park the read.
     struct ParkedUdpProxy {
+        gates: Arc<PacketGates>,
         dials: std::sync::atomic::AtomicUsize,
         health: meow_common::ProxyHealth,
     }
@@ -757,7 +880,7 @@ mod tests {
             _metadata: &Metadata,
         ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
             self.dials.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(ParkedReadConn))
+            Ok(Box::new(ParkedReadConn(Arc::clone(&self.gates))))
         }
         fn health(&self) -> &meow_common::ProxyHealth {
             &self.health
@@ -1095,6 +1218,8 @@ mod tests {
                     None,
                     "socks",
                     addr.port(),
+                    None,
+                    None,
                 )
                 .await;
             });
@@ -1176,6 +1301,23 @@ mod tests {
     fn parse_udp_request_rejects_fragment_and_short() {
         assert!(parse_udp_request(&[0, 0, 1, ATYP_IPV4, 1, 2, 3, 4, 0, 80]).is_err());
         assert!(parse_udp_request(&[0, 0]).is_err());
+        // Issue #734: a domain that is not a hostname is refused.
+        for bad in [
+            &b"a@evil.com"[..],
+            b"evil.com/x",
+            b"evil.com:1",
+            b"ev il",
+            b"",
+        ] {
+            let mut dg = vec![0, 0, 0, ATYP_DOMAIN, bad.len() as u8];
+            dg.extend_from_slice(bad);
+            dg.extend_from_slice(&[0x01, 0xBB, b'x']);
+            assert!(
+                parse_udp_request(&dg).is_err(),
+                "{:?} must be refused",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     /// Fake-IP datagrams must rejoin the single `Host`-keyed session via the
@@ -1189,6 +1331,7 @@ mod tests {
         // Parked conn keeps the session alive — a FlakyUdpProxy-style conn
         // that dies instantly would let a respawn masquerade as a rejoin.
         let proxy = Arc::new(ParkedUdpProxy {
+            gates: Arc::default(),
             dials: std::sync::atomic::AtomicUsize::new(0),
             health: meow_common::ProxyHealth::new(),
         });
@@ -1398,6 +1541,7 @@ mod tests {
                 key.clone(),
                 client,
                 Metadata::default(),
+                None,
                 SmallVec::from_slice(b"payload"),
             )
             .unwrap();
@@ -1729,8 +1873,29 @@ mod tests {
     /// next datagram to the same destination redials.
     #[tokio::test]
     async fn outbound_flush_ends_the_session_and_the_next_datagram_redials() {
+        pending_write_ends_and_redials(Stop::Flush).await;
+    }
+
+    #[tokio::test]
+    async fn reply_reader_exit_during_pending_write_redials() {
+        pending_write_ends_and_redials(Stop::ReaderExit).await;
+    }
+
+    #[tokio::test]
+    async fn short_udp_write_ends_session_without_retry() {
+        pending_write_ends_and_redials(Stop::ShortWrite).await;
+    }
+
+    enum Stop {
+        Flush,
+        ReaderExit,
+        ShortWrite,
+    }
+
+    async fn pending_write_ends_and_redials(stop: Stop) {
         tokio::time::timeout(Duration::from_secs(5), async {
             let proxy = Arc::new(ParkedUdpProxy {
+                gates: Arc::default(),
                 dials: std::sync::atomic::AtomicUsize::new(0),
                 health: meow_common::ProxyHealth::new(),
             });
@@ -1757,7 +1922,8 @@ mod tests {
             let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let inner = Arc::clone(tunnel.inner());
             let mut nat: HashMap<SessionKey, Session> = HashMap::new();
-            let client: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+            let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client = client_socket.local_addr().unwrap();
             let inbound = Metadata::default();
             let dst: SocketAddr = "203.0.113.10:5353".parse().unwrap();
             let key = SessionKey::Addr(dst);
@@ -1776,11 +1942,31 @@ mod tests {
             let dead = Arc::clone(&nat[&key].dead);
             assert!(!dead.load(Ordering::Relaxed), "a parked session stays up");
 
-            assert_eq!(tunnel.close_all_udp_sessions(), 1, "the session's flow");
+            proxy.gates.reading.notified().await;
+            proxy.gates.writing.notified().await;
+            proxy.gates.complete_write.notify_one();
+            handle_client_datagram(&inner, &relay, &mut nat, &packet, client, &inbound).unwrap();
+            proxy.gates.writing.notified().await;
+            assert_eq!(
+                proxy.gates.reads.load(Ordering::Relaxed),
+                1,
+                "a write must not restart the partial read"
+            );
+            proxy.gates.complete_reply.notify_one();
+            let mut reply = [0; 32];
+            let n = client_socket.recv(&mut reply).await.unwrap();
+            assert_eq!(&reply[10..n], b"ab");
+            proxy.gates.reading.notified().await;
+            match stop {
+                Stop::Flush => assert_eq!(tunnel.close_all_udp_sessions(), 1, "the session's flow"),
+                Stop::ReaderExit => proxy.gates.reader_exit.notify_one(),
+                Stop::ShortWrite => proxy.gates.short_write.notify_one(),
+            }
             assert!(
                 eventually(Duration::from_secs(2), || dead.load(Ordering::Relaxed)).await,
-                "the flush must end the session"
+                "the pending write must not keep the session alive"
             );
+            assert_eq!(proxy.gates.writes.load(Ordering::Relaxed), 2);
 
             handle_client_datagram(&inner, &relay, &mut nat, &packet, client, &inbound).unwrap();
             assert!(
@@ -1793,6 +1979,6 @@ mod tests {
             assert!(!Arc::ptr_eq(&nat[&key].dead, &dead));
         })
         .await
-        .expect("flush test timed out");
+        .expect("session termination test timed out");
     }
 }

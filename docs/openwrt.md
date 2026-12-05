@@ -34,9 +34,12 @@ same way. They cover the same architectures as above.
 Feature note: release binaries use the default meow-app feature set
 (`full` + `boring-tls`), so ECH and uTLS fingerprinting are included.
 
-32-bit arm / MIPS OpenWrt packages are not published: `boring-sys` does not
-build for those targets. Cross-build from source with
-`--no-default-features --features full` if you need them without BoringSSL.
+32-bit arm / MIPS OpenWrt `.ipk`/`.apk` packages are not published
+(`openwrt_archs` is empty for those targets in the release matrix). The
+static `meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz` release tarball
+works on 32-bit arm as-is. MIPS has no release artifact: `boring-sys`,
+which every feature bundle (`full` and `minimal` alike) requires, does not
+build there.
 
 Find your device's architecture with:
 
@@ -48,8 +51,10 @@ For example, a Raspberry Pi 4 OpenWrt image is typically
 `aarch64_cortex-a72`. If your architecture is not in the table but is a
 superset of one that is, the closest smaller package works — the binary
 makes no assumptions beyond the aarch64 baseline. Devices of other
-families (32-bit arm, mips, x86) can use a self-built static binary or,
-for `x86_64`, the `x86_64-unknown-linux-musl` release tarball as-is.
+families (32-bit arm, mips, x86) can use a release tarball or a self-built
+static binary: 32-bit arm has the
+`meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz` static build, and for
+`x86_64` the `x86_64-unknown-linux-musl` tarball works as-is.
 
 ## Install
 
@@ -155,13 +160,17 @@ not reimplement a dashboard:
   newest entry; text filter, level filter (all / warnings and errors / errors),
   errors in red and warnings in orange, Pause/Resume, and Download.
 
-`panel_port` and `secret` are authoritative: the init script passes them to
-meow as `--ext-ctl 0.0.0.0:<panel_port>` and `--secret <secret>`, overriding
-`external-controller` / `secret:` in the YAML. OpenWrt's default firewall
-blocks WAN-side access; set a secret if untrusted hosts share your LAN. If
-LuCI is served over HTTPS, the Panel view offers a new-tab link instead of
-embedding mixed content. Overview API requests stay on LuCI's authenticated
-origin; the packaged curl helper contacts only the router's loopback API.
+The init script uses `panel_port` for the controller address. It binds to
+loopback when the UCI `secret` is empty and to `0.0.0.0` when the secret is
+set. The UCI secret overrides the YAML secret through a root-only runtime
+file passed with `--secret-file`. Use a single line of printable ASCII
+without trailing spaces. The package sets `/etc/config/meow` and
+`/etc/meow/config.yaml` to mode `0600` on install and upgrade.
+
+OpenWrt's default firewall blocks WAN-side access. If LuCI is served over
+HTTPS, the Panel view offers a new-tab link to avoid mixed content. Overview
+API requests stay on LuCI's authenticated origin and the packaged curl helper
+contacts only the router's loopback API.
 
 ## Transparent proxy (gateway / side router)
 
@@ -208,7 +217,10 @@ Saving **Settings** synchronizes the selected local YAML before saving UCI:
   proxies and rules remain intact. Disabling DNS hijacking stops the firewall
   redirect but leaves the resolver configured for meow's own use.
 - IPv6 capture uses a dual-stack TCP listener in REDIRECT mode. IPv6 with
-  UDP TPROXY is rejected because that listener supports only IPv4.
+  UDP TPROXY remains rejected by the current OpenWrt/LuCI automatic
+  configuration: the core Linux listener is dual-stack capable, but this
+  wrapper's scripts, UI validation, dual-stack policy routing, socket-divert
+  behaviour and DNS scope have not been reworked and device-tested for it.
 
 The candidate YAML is checked with `meow -t` before replacement. Validation
 and upload errors prevent the UCI save; a subsequent UCI save failure restores
@@ -365,7 +377,7 @@ bash tests/test_luci_meow.sh
 - An opkg feed (per-release ipks only; `opkg update`-able feed may come
   later once this stabilizes).
 - An apk repository/feed (per-release `.apk` files only; they are unsigned).
-- 32-bit arm / mips release ipks — release artifacts require the default
-  `full` + `boring-tls` feature set; boring-sys does not build for those
-  targets. Build from source with `--no-default-features --features full`
-  if needed.
+- 32-bit arm / mips release ipks — the static armv7 tarball
+  (`meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz`) covers 32-bit arm
+  without a package; mips has no release artifact (boring-sys, required
+  by every feature bundle, does not build there).

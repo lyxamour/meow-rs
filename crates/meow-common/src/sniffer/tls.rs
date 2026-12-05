@@ -18,7 +18,7 @@ pub fn sniff_tls(buf: &[u8]) -> Option<SmolStr> {
     let record = buf.get(5..5 + record_len)?;
 
     // Handshake header: type(1) + length(3)
-    if record.is_empty() || record[0] != 0x01 {
+    if record.len() < 4 || record[0] != 0x01 {
         return None;
     }
     let handshake_len =
@@ -82,6 +82,11 @@ fn parse_sni_extension(data: &[u8]) -> Option<SmolStr> {
         if name_type == 0x00 {
             let name_bytes = list.get(pos..pos + name_len)?;
             let s = std::str::from_utf8(name_bytes).ok()?;
+            // A server_name that is not a hostname would steer the rules by
+            // a name no peer dials the same way (issue #734).
+            if !crate::is_valid_host(s) {
+                return None;
+            }
             // Hostnames are usually already lowercase — only pay for a
             // char-mapped rebuild when one actually contains uppercase.
             return Some(if s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -162,6 +167,14 @@ mod tests {
                 Some(host),
                 "SNI extraction failed for hostname {host:?}"
             );
+        }
+    }
+
+    /// Issue #734: an SNI that is not a hostname is not a sniffed name.
+    #[test]
+    fn sniff_tls_rejects_non_hostname_sni() {
+        for host in ["a@evil.com", "evil.com:443", "evil.com/x", "ev il.com"] {
+            assert_eq!(sniff_tls(&build_client_hello(host)), None, "{host:?}");
         }
     }
 
@@ -291,5 +304,17 @@ mod tests {
         record.extend_from_slice(&handshake);
 
         assert_eq!(sniff_tls(&record).as_deref(), Some("target.example.com"));
+    }
+}
+
+#[cfg(test)]
+mod truncated_handshake_regression {
+    #[test]
+    fn incomplete_handshake_header_never_panics() {
+        for length in 0..4 {
+            let mut packet = vec![0x16, 3, 3, 0, length];
+            packet.extend(std::iter::repeat_n(1, length as usize));
+            assert!(super::sniff_tls(&packet).is_none());
+        }
     }
 }

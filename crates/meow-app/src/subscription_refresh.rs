@@ -55,6 +55,10 @@ pub async fn run_loop(
     proxy_provider_refresh: Arc<
         meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
     >,
+    // The running named listeners (startup snapshot — refreshes never
+    // rebind them): their `proxy:`/`rule:` overrides gate every route
+    // the loop would publish.
+    running_listeners: Vec<meow_config::NamedListener>,
 ) {
     // Same provider-cache directory `load_config` used at startup — trusted
     // rebuilds of the daemon's own config must keep resolving relative
@@ -105,7 +109,11 @@ pub async fn run_loop(
             info!("Auto-refreshing subscription '{}'", name);
             // `strict` is a property of the daemon's live config, not the
             // fetched subscription payload — it gates both payload shape
-            // errors in the parser and ECH pre-resolution below.
+            // errors in the parser and ECH pre-resolution below. A remote
+            // payload defect (`PayloadDefect`) degrades: the iteration
+            // stamps `last_updated`, retains the previously applied
+            // contribution, and retries at `interval` — never a
+            // daemon-wide kill switch over third-party bytes.
             let strict = raw_config.read().strict.unwrap_or(false);
             // `proxy:` resolves against the route map published into the
             // provider dialer registry — a name a rebuild removed stays
@@ -231,22 +239,26 @@ pub async fn run_loop(
                             .iter()
                             .map(|e| (e.key().clone(), Arc::clone(e.value())))
                             .collect();
+                        let selection = tunnel.selection_backing();
+                        let dns_cell = tunnel.dns_outbound_cell();
                         move || {
-                            // The runtime variant wires
-                            // `SelectorStore::global()` so a `select` group
-                            // in the fetched config keeps the user's
-                            // persisted choice — the plain resolver variant
-                            // would reset every selector to its first
-                            // member on each refresh (issue #543). The
-                            // candidate's provider set still loads fresh
-                            // and is swapped into the live registry only
-                            // once validated (issue #533).
+                            // The runtime variant attaches the tunnel's
+                            // selection backing so a `select` group in the
+                            // fetched config keeps the user's persisted
+                            // choice — the plain resolver variant would
+                            // reset every selector to its first member on
+                            // each refresh (issue #543). The candidate's
+                            // provider set still loads fresh and is swapped
+                            // into the live registry only once validated
+                            // (issue #533).
                             meow_config::rebuild_from_raw_runtime(
                                 &candidate,
                                 Some(&resolver),
                                 &proxy_providers,
                                 cache_dir.as_deref(),
                                 &provider_dialer_registry,
+                                &selection,
+                                &dns_cell,
                             )
                         }
                     })
@@ -257,6 +269,7 @@ pub async fn run_loop(
                             let meow_config::RebuildResult {
                                 proxies: new_proxies,
                                 rules: new_rules,
+                                sub_rules: new_sub_rules,
                                 dialer_registry: new_registry,
                                 rule_providers: new_rule_providers,
                                 proxy_providers: new_proxy_providers,
@@ -283,6 +296,30 @@ pub async fn run_loop(
                                     &name,
                                     &format!("proxy group '{missing}' failed validation"),
                                 );
+                                let mut live = raw_config.write();
+                                if let Some(sub) = live
+                                    .subscriptions
+                                    .as_mut()
+                                    .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                {
+                                    sub.last_updated = Some(now);
+                                }
+                                continue;
+                            }
+                            // Same prospective-route sweep as
+                            // `apply_raw_to_tunnel`: a refresh that drops a
+                            // running listener's forced proxy or selected
+                            // block must not publish — the inbound cannot
+                            // be re-pointed without a restart.
+                            if let Err((_status, msg)) = meow_api::routes::listener_route_deps_guard(
+                                &running_listeners,
+                                &candidate,
+                                &new_proxies,
+                                &new_sub_rules,
+                                &new_proxy_providers,
+                            ) {
+                                warn!("subscription '{name}': {msg}; NOT committing");
+                                meow_api::routes::subscription_failed(&name, &msg);
                                 let mut live = raw_config.write();
                                 if let Some(sub) = live
                                     .subscriptions
@@ -340,6 +377,37 @@ pub async fn run_loop(
                                 }
                             };
 
+                            // The named-TUN fake-IP guard from
+                            // `commit_raw_candidate`: a refresh moving the
+                            // pool under a running named device strands
+                            // its pinned range — refuse before anything
+                            // publishes (the next interval retries).
+                            if let (Some(dns), Some(meow_tunnel::TunOwner::Named(tun_name))) =
+                                (&dns, tunnel.tun_owner())
+                            {
+                                if meow_api::routes::tun_fake_ip_changed(
+                                    &tunnel.resolver(),
+                                    &dns.resolver,
+                                ) {
+                                    let msg = format!(
+                                        "resolver change moves the fake-IP pool while \
+                                         named `type: tun` listener '{tun_name}' is running \
+                                         — the device pins the pool it started with; \
+                                         restart meow to apply it"
+                                    );
+                                    warn!("subscription '{name}': {msg}; NOT committing");
+                                    meow_api::routes::subscription_failed(&name, &msg);
+                                    let mut live = raw_config.write();
+                                    if let Some(sub) = live
+                                        .subscriptions
+                                        .as_mut()
+                                        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
+                                    {
+                                        sub.last_updated = Some(now);
+                                    }
+                                    continue;
+                                }
+                            }
                             // Publish the rebuilt resolver to every
                             // consumer before the route swap drops the old
                             // registry cell — a `#name` upstream resolving
@@ -353,7 +421,18 @@ pub async fn run_loop(
                                     dns,
                                 );
                             }
-                            tunnel.update_routing(new_proxies, new_rules, new_registry);
+                            tunnel.update_routing(
+                                new_proxies,
+                                new_rules,
+                                new_sub_rules,
+                                new_registry,
+                            );
+                            // `dns.respect-rules`: publish after the route
+                            // swap so a rule-routed upstream dial can never
+                            // read the new resolver against the old table.
+                            if let Some(dns) = &dns {
+                                meow_api::routes::publish_respect_rules(dns, &tunnel);
+                            }
                             // Commit point: the candidate's provider sets —
                             // already referenced by the rules and DNS
                             // `rule-set:` matchers — become the live

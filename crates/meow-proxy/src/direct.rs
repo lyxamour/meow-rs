@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowError, Metadata, PollPacketConn, ProxyAdapter, ProxyConn, ProxyHealth,
+    ProxyPacketConn, Result,
 };
 use meow_dns::Resolver;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
@@ -13,7 +14,6 @@ pub struct DirectAdapter {
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
     /// `C.Compatible` type tag, used as GLOBAL's default member).
     adapter_type: AdapterType,
-    routing_mark: Option<u32>,
     /// Optional internal DNS resolver. When set, `dial_tcp` resolves
     /// hostnames via this resolver instead of the OS resolver — this is
     /// important when meow-rs *is* the system DNS, because routing a direct
@@ -23,6 +23,12 @@ pub struct DirectAdapter {
     /// built via `with_resolver_slot` the slot is shared with the tunnel,
     /// so map `DIRECT` and `TunnelInner.direct` track one generation.
     resolver: Option<meow_dns::ResolverSlot>,
+    /// The tunnel's shared slot, consulted only for its
+    /// `dns.direct-nameserver` resolver. Set on user-declared `type: direct`
+    /// proxies without a `dns:` override so they follow `direct-nameserver`
+    /// like the built-in DIRECT, while every other lookup keeps the
+    /// adapter's own resolution (`resolver`, else the OS resolver).
+    direct_slot: Option<meow_dns::ResolverSlot>,
     /// Wall-clock bound on `TcpStream::connect`. iOS / macOS scoped-routing
     /// and reachability-cache transients can leave a `connect()` hanging
     /// indefinitely against a destination whose route is in flux (Wi-Fi
@@ -39,8 +45,8 @@ impl DirectAdapter {
     pub fn new() -> Self {
         Self {
             adapter_type: AdapterType::Direct,
-            routing_mark: None,
             resolver: None,
+            direct_slot: None,
             connect_timeout: None,
             health: ProxyHealth::new(),
         }
@@ -48,18 +54,13 @@ impl DirectAdapter {
 
     /// `COMPATIBLE` built-in — a direct dialer carrying the `Compatible`
     /// type tag, like upstream `NewCompatible`. Receives the same
-    /// routing-mark/resolver/timeout options as `DIRECT` via the `with_*`
+    /// resolver/timeout options as `DIRECT` via the `with_*`
     /// builders.
     pub fn compatible() -> Self {
         Self {
             adapter_type: AdapterType::Compatible,
             ..Self::new()
         }
-    }
-
-    pub fn with_routing_mark(mut self, routing_mark: u32) -> Self {
-        self.routing_mark = Some(routing_mark);
-        self
     }
 
     /// Wrap `resolver` in a fresh private slot — this adapter will not
@@ -75,6 +76,15 @@ impl DirectAdapter {
     /// (issue #514).
     pub fn with_resolver_slot(mut self, slot: meow_dns::ResolverSlot) -> Self {
         self.resolver = Some(slot);
+        self
+    }
+
+    /// Follow `slot`'s `dns.direct-nameserver` resolver (see the
+    /// `direct_slot` field doc). Ignored while `resolver` is set: a shared
+    /// resolver slot already carries the direct resolver, and a private one
+    /// is an explicit per-proxy `dns:` override.
+    pub fn with_direct_resolver_slot(mut self, slot: meow_dns::ResolverSlot) -> Self {
+        self.direct_slot = Some(slot);
         self
     }
 
@@ -99,6 +109,16 @@ impl DirectAdapter {
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
     /// avoiding the OS resolver whenever possible.
     async fn resolve_targets(&self, metadata: &Metadata) -> Result<Vec<SocketAddr>> {
+        // 0. `dns.direct-nameserver` (mihomo `DirectHostResolver`): a named
+        //    destination resolves through it even when rule matching already
+        //    pre-resolved `dst_ip` via the main nameservers — mihomo's direct
+        //    dial prefers `Host` over `DstIP` for the same reason.
+        if let Some(direct) = self.direct_resolver() {
+            if Self::is_named(metadata) {
+                return Self::resolve_host_with(&direct, metadata).await;
+            }
+        }
+
         // 1. Destination already resolved (e.g. by rule-matching pre_resolve,
         //    or when the client supplied an IP literal).
         if let Some(ip) = metadata.dst_ip {
@@ -117,30 +137,15 @@ impl DirectAdapter {
         //    standalone usage).
         if !metadata.host.is_empty() {
             if let Some(resolver) = &self.resolver {
-                let resolver = Arc::clone(&resolver.read());
-                return match resolver.resolve_ips(&metadata.host).await {
-                    Ok(Some(ips)) if !ips.is_empty() => Ok(ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, metadata.dst_port))
-                        .collect()),
-                    // The lookup itself failed — the io error keeps its
-                    // raw_os_error, so a local EMFILE while opening the
-                    // resolver socket stays `is_local_resource_error`
-                    // instead of dead-marking this member (#682).
-                    Err(e) => Err(MeowError::Io(e)),
-                    Ok(None) => Err(MeowError::Dns(format!(
-                        "direct: failed to resolve {}",
-                        metadata.host
-                    ))),
-                    Ok(Some(_)) => Err(MeowError::Dns(format!(
-                        "direct: no address for {}",
-                        metadata.host
-                    ))),
-                };
+                let resolver = Arc::clone(&resolver.read().resolver);
+                return Self::resolve_host_with(&resolver, metadata).await;
             }
 
-            // Legacy fallback: let tokio use getaddrinfo. Only reachable when
-            // no resolver was injected — production code paths always inject.
+            // Legacy fallback: let tokio use getaddrinfo. Reachable whenever
+            // no resolver was injected — the built-in DIRECT always injects,
+            // but a `type: direct` user node without `dns:` does not, so this
+            // path is live in production and libc folds inet_aton spellings
+            // (`0x7f000001`) into IPs here.
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((&*metadata.host, metadata.dst_port))
                     .await
@@ -152,13 +157,90 @@ impl DirectAdapter {
                     metadata.host, metadata.dst_port
                 )));
             }
-            return Ok(addrs);
+            // The node's `ip-version` applies here exactly as it does to
+            // the resolver paths above (issue #974).
+            return apply_ip_version(addrs, metadata);
         }
 
         Err(MeowError::Proxy(
             "direct: metadata has no destination".into(),
         ))
     }
+
+    /// The current generation's `dns.direct-nameserver` resolver, if any.
+    fn direct_resolver(&self) -> Option<Arc<Resolver>> {
+        self.resolver
+            .as_ref()
+            .or(self.direct_slot.as_ref())
+            .and_then(|slot| slot.read().resolver.direct_resolver().map(Arc::clone))
+    }
+
+    /// `true` when `metadata` names a host (not an IP literal) that the
+    /// `dns.direct-nameserver` resolver will resolve at dial time.
+    fn direct_resolver_applies(&self, metadata: &Metadata) -> bool {
+        Self::is_named(metadata) && self.direct_resolver().is_some()
+    }
+
+    /// `true` when `metadata` names a host the `dns.direct-nameserver`
+    /// resolver should answer for: a real name (not an IP literal), except
+    /// a UDP flow whose name was only snooped back from the destination IP
+    /// (`DnsMode::Mapping`, redir-host). mihomo's UDP dial drops that host
+    /// (`Metadata.Pure()`) and sends to the address the client chose; TCP
+    /// keeps the host and re-resolves it, so it stays covered here.
+    fn is_named(metadata: &Metadata) -> bool {
+        let snooped_udp = metadata.network == meow_common::Network::Udp
+            && metadata.dns_mode == meow_common::DnsMode::Mapping
+            && metadata.dst_ip.is_some();
+        !snooped_udp
+            && !metadata.host.is_empty()
+            && meow_common::metadata_ip_literal(&metadata.host).is_none()
+    }
+
+    async fn resolve_host_with(
+        resolver: &Resolver,
+        metadata: &Metadata,
+    ) -> Result<Vec<SocketAddr>> {
+        match resolver.resolve_ips(&metadata.host).await {
+            Ok(Some(ips)) if !ips.is_empty() => apply_ip_version(
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, metadata.dst_port))
+                    .collect(),
+                metadata,
+            ),
+            // The lookup itself failed — the io error keeps its
+            // raw_os_error, so a local EMFILE while opening the
+            // resolver socket stays `is_local_resource_error`
+            // instead of dead-marking this member (#682).
+            Err(e) => Err(MeowError::Io(e)),
+            Ok(None) => Err(MeowError::Dns(format!(
+                "direct: failed to resolve {}",
+                metadata.host
+            ))),
+            Ok(Some(_)) => Err(MeowError::Dns(format!(
+                "direct: no address for {}",
+                metadata.host
+            ))),
+        }
+    }
+}
+
+/// The node's `ip-version` (issue #974) applied to *resolved* direct
+/// candidates: the dial scope `WrappedProxy` installs names the egress
+/// family — a `dual`/unscoped read is the identity, so the built-in
+/// DIRECT's callers never observe it. Literal/`dst_ip` candidates return
+/// above, ahead of any resolution, so they bypass the filter — matching
+/// the `resolve_addrs` chokepoint, where a literal short-circuits too.
+/// The io error keeps `InvalidInput` — no `raw_os_error`, so a filtered
+/// family miss is a dial failure, not a local-resource one (#682/#668).
+fn apply_ip_version(addrs: Vec<SocketAddr>, metadata: &Metadata) -> Result<Vec<SocketAddr>> {
+    meow_common::apply_ip_version_filter(addrs, meow_common::dialer_opts().ip_version).map_err(
+        |e| {
+            MeowError::Io(std::io::Error::new(
+                e.kind(),
+                format!("direct: {}:{}: {e}", metadata.host, metadata.dst_port),
+            ))
+        },
+    )
 }
 
 impl Default for DirectAdapter {
@@ -189,6 +271,18 @@ impl tokio::io::AsyncWrite for DirectConn {
         std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -205,7 +299,11 @@ impl tokio::io::AsyncWrite for DirectConn {
 }
 
 impl Unpin for DirectConn {}
-impl ProxyConn for DirectConn {}
+impl ProxyConn for DirectConn {
+    fn tcp_stream(&self) -> Option<&TcpStream> {
+        Some(&self.0)
+    }
+}
 
 // UDP wrapper
 struct DirectPacketConn {
@@ -227,7 +325,13 @@ impl ProxyPacketConn for DirectPacketConn {
             // send_to() with the caller's placeholder arg would fail with
             // EISCONN on a connected socket.
             Some(_) => self.socket.send(buf).await.map_err(MeowError::Io),
-            None => self.socket.send_to(buf, addr).await.map_err(MeowError::Io),
+            // The socket's family follows the canonical peer
+            // (`bind_udp_for_peer`), so a mapped destination is sent as IPv4.
+            None => self
+                .socket
+                .send_to(buf, meow_common::canonical_socket_addr(*addr))
+                .await
+                .map_err(MeowError::Io),
         }
     }
 
@@ -237,6 +341,56 @@ impl ProxyPacketConn for DirectPacketConn {
 
     fn close(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// A raw direct socket is the one conn whose answer is local fact:
+    /// `connect()`ed, replies can only come from the bound peer (the
+    /// kernel filters the rest); unbound, `send_to` goes exactly to the
+    /// canonical requested address.
+    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        Some(match self.bound {
+            Some(bound) => bound,
+            None => meow_common::canonical_socket_addr(requested),
+        })
+    }
+
+    /// A raw UDP socket — poll-capable by definition (one
+    /// `poll_recv_from`/`poll_send[_to]` per datagram).
+    fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
+        Some(self)
+    }
+}
+
+impl PollPacketConn for DirectPacketConn {
+    fn poll_read_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
+        let mut rb = tokio::io::ReadBuf::new(buf);
+        match self.socket.poll_recv_from(cx, &mut rb) {
+            std::task::Poll::Ready(Ok(src)) => std::task::Poll::Ready(Ok((rb.filled().len(), src))),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowError::Io(e))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn poll_write_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+        addr: &SocketAddr,
+    ) -> std::task::Poll<Result<usize>> {
+        match self.bound {
+            // Same arms as `write_packet`: connected sockets `poll_send`
+            // (a `poll_send_to` with the placeholder arg would be
+            // EISCONN), unbound ones `poll_send_to` the canonical addr.
+            Some(_) => self.socket.poll_send(cx, buf),
+            None => self
+                .socket
+                .poll_send_to(cx, buf, meow_common::canonical_socket_addr(*addr)),
+        }
+        .map(|r| r.map_err(MeowError::Io))
     }
 }
 
@@ -268,49 +422,6 @@ where
     }
 }
 
-/// Create a TCP socket with an optional routing mark (SO_MARK on Linux)
-/// set BEFORE connecting, so the SYN packet is already marked. On Android
-/// the installed `meow_common::SocketProtector` is applied to the socket
-/// fd (also pre-connect) so the dial bypasses VpnService when meow-rs runs
-/// inside a VPN app.
-async fn connect_with_mark(
-    dest: SocketAddr,
-    routing_mark: Option<u32>,
-) -> std::io::Result<TcpStream> {
-    #[cfg(target_os = "linux")]
-    if let Some(mark) = routing_mark {
-        use socket2::{Domain, Protocol, Socket, Type};
-
-        let domain = if dest.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-
-        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_mark(mark)?;
-        // TUN global-route loop avoidance (#375): this branch bypasses
-        // `meow_common::connect_tcp`, so apply the outbound-interface
-        // binding here too (no-op when none is installed).
-        meow_common::apply_outbound_interface(&socket, domain)?;
-        socket.set_nonblocking(true)?;
-
-        match socket.connect(&dest.into()) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(e) => return Err(e),
-        }
-
-        let std_stream: std::net::TcpStream = socket.into();
-        return TcpStream::from_std(std_stream);
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = routing_mark;
-
-    meow_common::connect_tcp(dest).await
-}
-
 #[async_trait]
 impl ProxyAdapter for DirectAdapter {
     fn name(&self) -> &str {
@@ -334,27 +445,14 @@ impl ProxyAdapter for DirectAdapter {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let dests = self.resolve_targets(metadata).await?;
-        let mut last_err = None;
-
-        for dest in dests {
-            match apply_connect_timeout(
-                connect_with_mark(dest, self.routing_mark),
-                self.connect_timeout,
-                dest,
-            )
-            .await
-            {
-                Ok(stream) => return Ok(Box::new(DirectConn(stream))),
-                // An errno-backed connect failure (e.g. EMFILE on
-                // socket()) outranks a later context-only error — the
-                // errno is what dead-mark classification reads (issue
-                // #668); this error also escapes through relay hop-0 /
-                // dialer-proxy front boundaries.
-                Err(err) => last_err = MeowError::prefer_errno(last_err, err),
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| MeowError::Proxy("direct: no reachable address".into())))
+        let stream = meow_common::connect_tcp_candidates(dests, |dest| async move {
+            apply_connect_timeout(meow_common::connect_tcp(dest), self.connect_timeout, dest)
+                .await
+                .map_err(|error| error.into_io_error("direct candidate"))
+        })
+        .await
+        .map_err(MeowError::Io)?;
+        Ok(Box::new(DirectConn(stream)))
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
@@ -373,15 +471,17 @@ impl ProxyAdapter for DirectAdapter {
         // and *connect* the socket. The conn is bound: the caller holds no
         // literal for a name target and its write arg is only an advisory
         // placeholder.
-        if metadata.domain_udp_target().is_some() {
+        //
+        // A named destination under `dns.direct-nameserver` takes the same
+        // bound path: the listener's `dst_ip` came from the main
+        // nameservers (NAT key), while `resolve_targets` re-resolves the
+        // host through the direct resolver, so the socket connects there
+        // and the caller's main-resolved write address is ignored.
+        if metadata.domain_udp_target().is_some() || self.direct_resolver_applies(metadata) {
             let mut last_err = None;
             for addr in self.resolve_targets(metadata).await? {
-                let bind: SocketAddr = if addr.is_ipv4() {
-                    "0.0.0.0:0".parse().expect("static")
-                } else {
-                    "[::]:0".parse().expect("static")
-                };
-                let socket = match meow_common::bind_udp(bind).await {
+                let addr = meow_common::canonical_socket_addr(addr);
+                let socket = match meow_common::bind_udp_for_peer(addr.ip()).await {
                     Ok(s) => s,
                     Err(e) => {
                         last_err = MeowError::prefer_errno_io(last_err, e);
@@ -390,6 +490,10 @@ impl ProxyAdapter for DirectAdapter {
                 };
                 match socket.connect(addr).await {
                     Ok(()) => {
+                        // A chained QUIC transport can ride this
+                        // association — same receive-buffer headroom as
+                        // the QUIC raw path.
+                        meow_common::enlarge_udp_recv_buffer(&socket);
                         return Ok(Box::new(DirectPacketConn {
                             socket,
                             bound: Some(addr),
@@ -413,14 +517,14 @@ impl ProxyAdapter for DirectAdapter {
         // session only ever targets one destination → one address family; we
         // bind the matching family up front. Falls back to IPv4 when the
         // destination family is unknown (preserves the legacy behaviour).
-        let dst_is_v6 = match metadata.dst_ip {
-            Some(ip) => ip.is_ipv6(),
-            None => meow_common::metadata_ip_literal(&metadata.host).is_some_and(|ip| ip.is_ipv6()),
-        };
-        let bind_addr = if dst_is_v6 { "[::]:0" } else { "0.0.0.0:0" };
-        let socket = meow_common::bind_udp(bind_addr)
+        let peer = metadata
+            .dst_ip
+            .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
+            .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+        let socket = meow_common::bind_udp_for_peer(peer)
             .await
             .map_err(MeowError::Io)?;
+        meow_common::enlarge_udp_recv_buffer(&socket);
         Ok(Box::new(DirectPacketConn {
             socket,
             bound: None,
@@ -451,6 +555,35 @@ impl ProxyAdapter for DirectAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_conn_preserves_vectored_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let expected = stream.is_write_vectored();
+        assert!(
+            expected,
+            "fixture socket must support scatter/gather writes"
+        );
+        let mut conn = super::DirectConn(stream);
+        assert_eq!(
+            conn.is_write_vectored(),
+            expected,
+            "wrapper lost the socket capability"
+        );
+        let chunks = [
+            std::io::IoSlice::new(b"head"),
+            std::io::IoSlice::new(b"body"),
+        ];
+        assert_eq!(conn.write_vectored(&chunks).await.unwrap(), 8);
+        let mut received = [0; 8];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"headbody");
+    }
+
     use super::*;
     use meow_common::DnsMode;
     use meow_dns::HostEntry;
@@ -475,6 +608,53 @@ mod tests {
             dst_port: port,
             ..Default::default()
         }
+    }
+
+    fn hosts_only_resolver(host: &str, ip: IpAddr) -> Resolver {
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert(host, vec![ip].into());
+        Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true)
+    }
+
+    #[tokio::test]
+    async fn direct_resolver_overrides_pre_resolved_destination() {
+        let main_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let direct_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let mut main = hosts_only_resolver("node.test", main_ip);
+        main.set_direct_resolver(Arc::new(hosts_only_resolver("node.test", direct_ip)));
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(main));
+
+        // Rule matching pre-resolved through the main nameservers.
+        let mut metadata = tcp_metadata("node.test", 443);
+        metadata.dst_ip = Some(main_ip);
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            vec![SocketAddr::new(direct_ip, 443)]
+        );
+
+        // No name to resolve — the literal destination is dialed as-is.
+        assert_eq!(
+            adapter
+                .resolve_targets(&udp_metadata(main_ip))
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(main_ip, 443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_direct_resolver_pre_resolved_destination_is_kept() {
+        let main_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(hosts_only_resolver(
+            "node.test",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+        )));
+        let mut metadata = tcp_metadata("node.test", 443);
+        metadata.dst_ip = Some(main_ip);
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            vec![SocketAddr::new(main_ip, 443)]
+        );
     }
 
     #[tokio::test]
@@ -533,6 +713,8 @@ mod tests {
             .dial_tcp(&tcp_metadata("127.0.0.1", port))
             .await
             .expect("COMPATIBLE must dial direct");
+        // The relay splices a direct connection through this socket.
+        assert!(conn.tcp_stream().is_some());
         conn.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
         conn.read_exact(&mut buf).await.unwrap();
@@ -755,6 +937,180 @@ mod tests {
         assert_eq!(&buf[..n], b"ping");
         assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
         echo_task.await.unwrap();
+    }
+
+    /// Ordinary listener UDP carries a main-resolved `dst_ip` (NAT key).
+    /// Under `dns.direct-nameserver` the named destination re-resolves
+    /// through the direct resolver and the socket connects there; the
+    /// caller's main-resolved write address is ignored.
+    #[tokio::test]
+    async fn dial_udp_named_destination_uses_direct_resolver() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+
+        let main_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let mut main = hosts_only_resolver("node.test", main_ip);
+        main.set_direct_resolver(Arc::new(hosts_only_resolver(
+            "node.test",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )));
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(main));
+
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "node.test".into(),
+            dst_ip: Some(main_ip),
+            dst_port: port,
+            ..Default::default()
+        };
+        assert!(meta.domain_udp_target().is_none());
+        let conn = adapter.dial_udp(&meta).await.expect("dial_udp");
+        conn.write_packet(b"ping", &SocketAddr::new(main_ip, port))
+            .await
+            .expect("write");
+        let mut buf = [0u8; 16];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .expect("reply from the direct-resolved address")
+            .expect("read");
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        echo_task.await.unwrap();
+    }
+
+    /// A redir-host snooped name on UDP is only a label for the address
+    /// the client chose (upstream `DNSMapping` + `Metadata.Pure()`): the
+    /// direct resolver must not re-resolve it, so the socket keeps sending
+    /// to `dst_ip`. TCP still re-resolves the name, as upstream does.
+    #[tokio::test]
+    async fn snooped_udp_name_keeps_client_destination() {
+        let main_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let direct_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let mut main = hosts_only_resolver("node.test", main_ip);
+        main.set_direct_resolver(Arc::new(hosts_only_resolver("node.test", direct_ip)));
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(main));
+
+        let snooped = |network| Metadata {
+            network,
+            host: "node.test".into(),
+            dst_ip: Some(main_ip),
+            dst_port: 443,
+            dns_mode: DnsMode::Mapping,
+            ..Default::default()
+        };
+        let udp = snooped(meow_common::Network::Udp);
+        assert!(!adapter.direct_resolver_applies(&udp));
+        assert_eq!(
+            adapter.resolve_targets(&udp).await.unwrap(),
+            vec![SocketAddr::new(main_ip, 443)]
+        );
+        assert_eq!(
+            adapter
+                .resolve_targets(&snooped(meow_common::Network::Tcp))
+                .await
+                .unwrap(),
+            vec![SocketAddr::new(direct_ip, 443)]
+        );
+    }
+
+    /// A user-declared direct proxy shares the tunnel slot for
+    /// `direct-nameserver` only: without one its pre-resolved destination
+    /// is kept, with one the name re-resolves through it.
+    #[tokio::test]
+    async fn direct_resolver_slot_only_supplies_direct_nameserver() {
+        let main_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let direct_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let slot = meow_dns::new_resolver_slot(Arc::new(hosts_only_resolver(
+            "node.test",
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+        )));
+        let adapter = DirectAdapter::new().with_direct_resolver_slot(Arc::clone(&slot));
+        let mut metadata = tcp_metadata("node.test", 443);
+        metadata.dst_ip = Some(main_ip);
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            vec![SocketAddr::new(main_ip, 443)]
+        );
+
+        // A config swap installs a generation carrying `direct-nameserver`.
+        let mut main = hosts_only_resolver("node.test", main_ip);
+        main.set_direct_resolver(Arc::new(hosts_only_resolver("node.test", direct_ip)));
+        *slot.write() = meow_dns::ResolverGen {
+            resolver: Arc::new(main),
+            enabled: true,
+        };
+        assert_eq!(
+            adapter.resolve_targets(&metadata).await.unwrap(),
+            vec![SocketAddr::new(direct_ip, 443)]
+        );
+
+        // An explicit per-proxy `dns:` resolver wins over the shared slot.
+        let own = DirectAdapter::new()
+            .with_resolver(Arc::new(hosts_only_resolver("node.test", main_ip)))
+            .with_direct_resolver_slot(slot);
+        assert_eq!(
+            own.resolve_targets(&metadata).await.unwrap(),
+            vec![SocketAddr::new(main_ip, 443)]
+        );
+    }
+
+    /// Issue #974: a `type: direct` node's `ip-version` selects the egress
+    /// family of the *destination* — resolved candidates only. `dst_ip`
+    /// and literal hosts still short-circuit above the filter.
+    #[tokio::test]
+    async fn resolve_targets_applies_scope_ip_version() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert("node.test", vec![v4, v6].into());
+        let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true);
+        let adapter = DirectAdapter::new().with_resolver(Arc::new(resolver));
+
+        let scoped = meow_common::DialerOpts {
+            ip_version: meow_common::IpVersion::Ipv6,
+            ..Default::default()
+        };
+        let got = meow_common::dialer_opts_scope(
+            scoped,
+            adapter.resolve_targets(&tcp_metadata("node.test", 443)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, vec![SocketAddr::new(v6, 443)]);
+
+        // A literal destination bypasses the filter — it never resolved.
+        let scoped_v4 = meow_common::DialerOpts {
+            ip_version: meow_common::IpVersion::Ipv4,
+            ..Default::default()
+        };
+        let mut literal = tcp_metadata("[::1]", 443);
+        literal.dst_ip = None;
+        assert_eq!(
+            meow_common::dialer_opts_scope(scoped_v4, adapter.resolve_targets(&literal),)
+                .await
+                .unwrap(),
+            vec!["[::1]:443".parse().unwrap()]
+        );
+        // A pre-resolved dst_ip likewise.
+        let mut pre = tcp_metadata("node.test", 443);
+        pre.dst_ip = Some(v4);
+        assert_eq!(
+            meow_common::dialer_opts_scope(
+                meow_common::DialerOpts {
+                    ip_version: meow_common::IpVersion::Ipv6,
+                    ..Default::default()
+                },
+                adapter.resolve_targets(&pre),
+            )
+            .await
+            .unwrap(),
+            vec![SocketAddr::new(v4, 443)]
+        );
     }
 
     /// `EMFILE` on unix, `WSAEMFILE` on Windows — both are in

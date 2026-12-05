@@ -13,11 +13,86 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const ALPN_H3: &[u8] = b"h3";
+/// Initial windows, as Hysteria's client (8 MiB stream, 20 MiB connection).
 const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
 const CONN_RECEIVE_WINDOW: u64 = STREAM_RECEIVE_WINDOW * 5 / 2;
+/// quiche's auto-tuning ceilings.
+const MAX_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
+const MAX_CONN_WINDOW: u64 = 24 * 1024 * 1024;
+/// Floor of the memory-scaled connection ceiling.
+const MIN_AUTO_CONN_WINDOW: u64 = 4 * 1024 * 1024;
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_STREAMS: u64 = 1024;
 const DGRAM_QUEUE_LEN: usize = 1024;
+/// quic-go's ceiling (1500 − IPv6 40 − UDP 8); PMTUD finds the path's.
+pub(super) const MAX_SEND_UDP_PAYLOAD: usize = 1452;
+
+/// Flow-control windows in effect, bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct Windows {
+    initial_stream: u64,
+    max_stream: u64,
+    initial_conn: u64,
+    max_conn: u64,
+}
+
+/// The configured windows, defaults filled in. Unset, the connection ceiling
+/// scales with RAM (MemTotal / 16, 4..=24 MiB — the crossover is 384 MB of
+/// total RAM): a client reading slower than the server sends parks a whole
+/// window in this process, and the stock 20-24 MiB per connection is a third
+/// of a 64 MB router (meow-openwrt; tunbench, 20 Mbit/s client: 29-33 MB
+/// anon). Initials never exceed their ceilings.
+///
+/// `max_stream` defaults to `min(16 MiB, max_conn)` — mihomo advertises the
+/// independent 16 MiB, but a stream can never outrun the connection credit
+/// anyway, so clamping the advertised window is functionally equivalent and
+/// keeps the QUIC `conn ≥ stream` invariant explicit.
+fn resolve_windows(cfg: super::ReceiveWindows, mem_total: Option<u64>) -> Windows {
+    let auto_conn = mem_total.map_or(MAX_CONN_WINDOW, |m| {
+        (m / 16).clamp(MIN_AUTO_CONN_WINDOW, MAX_CONN_WINDOW)
+    });
+    if cfg.max_conn.is_none() && auto_conn < MAX_CONN_WINDOW {
+        tracing::debug!(
+            "hysteria2: RAM-scaled connection window ceiling: {} MiB",
+            auto_conn / (1024 * 1024)
+        );
+    }
+    let max_conn = cfg.max_conn.unwrap_or(auto_conn);
+    let max_stream = cfg.max_stream.unwrap_or(MAX_STREAM_WINDOW).min(max_conn);
+    Windows {
+        initial_stream: cfg
+            .initial_stream
+            .unwrap_or(STREAM_RECEIVE_WINDOW)
+            .min(max_stream),
+        max_stream,
+        initial_conn: cfg
+            .initial_conn
+            .unwrap_or(CONN_RECEIVE_WINDOW)
+            .min(max_conn),
+        max_conn,
+    }
+}
+
+/// `MemTotal` in bytes, read once (Linux; `None` elsewhere). Deliberately
+/// the host's physical RAM, not the cgroup limit: physical RAM is static
+/// and explicit config overrides the scaling, so a container seeing more
+/// than its cgroup allowance keeps the stock windows rather than guessing
+/// at quota files that vary by runtime.
+fn mem_total() -> Option<u64> {
+    static MEM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEM.get_or_init(|| {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: u64 = s
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()?;
+        Some(kb.saturating_mul(1024))
+    })
+}
 
 /// Build a client `quiche::Config` for the given hysteria2 config.
 pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
@@ -34,7 +109,10 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
         CertVerifier::Insecure => ssl.set_verify(SslVerifyMode::NONE),
         CertVerifier::WebPki => {
             seed_roots(&mut ssl)?;
-            ssl.set_verify(SslVerifyMode::PEER);
+            ssl.set_verify_callback(
+                SslVerifyMode::PEER,
+                meow_transport::tls::distrust::verify_callback,
+            );
         }
     }
 
@@ -47,28 +125,33 @@ pub fn build_quiche_config(config: &Config) -> Result<quiche::Config> {
     quic.set_application_protos(&[ALPN_H3])
         .map_err(|e| Error::tls(format!("quiche alpn: {e}")))?;
     quic.set_max_idle_timeout(u64::try_from(MAX_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX));
-    quic.set_initial_max_data(CONN_RECEIVE_WINDOW);
-    quic.set_initial_max_stream_data_bidi_local(STREAM_RECEIVE_WINDOW);
-    quic.set_initial_max_stream_data_bidi_remote(STREAM_RECEIVE_WINDOW);
-    quic.set_initial_max_stream_data_uni(STREAM_RECEIVE_WINDOW);
+    let w = resolve_windows(config.windows, mem_total());
+    quic.set_initial_max_data(w.initial_conn);
+    quic.set_max_connection_window(w.max_conn);
+    quic.set_initial_max_stream_data_bidi_local(w.initial_stream);
+    quic.set_initial_max_stream_data_bidi_remote(w.initial_stream);
+    quic.set_initial_max_stream_data_uni(w.initial_stream);
+    quic.set_max_stream_window(w.max_stream);
     quic.set_initial_max_streams_bidi(MAX_CONCURRENT_STREAMS);
     quic.set_initial_max_streams_uni(MAX_CONCURRENT_STREAMS);
     // hysteria2 disables the QUIC bit greasing.
     quic.grease(false);
-    // quic-go (sing-box, mihomo) probes up to 1452 bytes. The sender is bound
-    // by the per-packet sendto, so packet size is rate: 1200 -> 1452 bytes
-    // took a 128 MiB upload (20 ms netem) from ~400 to ~480 Mbit/s.
-    if super::driver::CAN_DONT_FRAGMENT {
-        quic.set_max_send_udp_payload_size(super::driver::MAX_UDP_PAYLOAD);
-        quic.discover_pmtu(true);
-    }
     // UDP relay rides QUIC datagrams.
     quic.enable_dgram(true, DGRAM_QUEUE_LEN, DGRAM_QUEUE_LEN);
-
-    // BBR like sing-quic (hysteria2/client.go:598-608) and mihomo: it is the
-    // client's congestion control without `up`, and Brutal replaces it after
-    // authentication (`Connection::set_brutal_bandwidth` needs this sender).
+    // Hysteria 2 clients run BBR or, with a bandwidth set, Brutal —
+    // which quiche lacks, so meow always runs BBRv2, never a
+    // loss-driven CC: quiche's default CUBIC collapses its window on
+    // the datagram loss a saturated UDP relay sees, and the upload rate
+    // with it (OpenWrt TUN benchmark: 0.4 Mbit/s at 300 Mbit/s offered).
     quic.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
+    // quiche sends 1200-byte packets by default: a 1200-byte UDP payload
+    // plus the Hysteria 2 header then no longer fits one DATAGRAM frame and
+    // goes out as two fragments — twice the packets, and a lost half drops
+    // the whole datagram at the server's defragger. quic-go (Hysteria,
+    // mihomo) grows to 1452 with DPLPMTUD; do the same, probing so a
+    // smaller path MTU (PPPoE + IPv6) is found rather than black-holed.
+    quic.set_max_send_udp_payload_size(MAX_SEND_UDP_PAYLOAD);
+    quic.discover_pmtu(true);
     // quiche's BBRv2 treats loss above 1.5% as congestion; sing-quic's and
     // mihomo's BBR do not. Netem 5% random loss + 20 ms, 128 MiB upload:
     // default 12-18 Mbit/s, 0.3 -> 177-251, 0.6 -> 295-398, sing-box ~450.
@@ -135,16 +218,17 @@ fn leaf_matches_pin(ctx: &mut X509StoreContextRef, expected: &[u8; 32]) -> bool 
     Sha256::digest(&der).as_slice() == expected
 }
 
-/// Seed the BoringSSL verify store with the Mozilla CA bundle (mirrors
-/// `meow-transport`'s BoringSSL backend). The default store is empty.
+/// Seed the BoringSSL verify store with the Mozilla CA bundle. The default
+/// store is empty. A context is built per QUIC connection, so the roots come
+/// pre-parsed and shared (`meow_transport::tls::mozilla_roots`): parsing
+/// ~120 certificates each time cost CPU per connect and kept a private copy
+/// alive with every connection.
 fn seed_roots(ssl: &mut SslContextBuilder) -> Result<()> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| Error::tls(format!("X509StoreBuilder: {e}")))?;
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let x509 = boring::x509::X509::from_der(cert.as_ref())
-            .map_err(|e| Error::tls(format!("root cert parse: {e}")))?;
+    for x509 in meow_transport::tls::mozilla_roots() {
         store
-            .add_cert(x509)
+            .add_cert(x509.clone())
             .map_err(|e| Error::tls(format!("root store add_cert: {e}")))?;
     }
     ssl.set_cert_store_builder(store);
@@ -457,6 +541,57 @@ mod tests {
     #[test]
     fn skip_cert_verify_without_a_pin_accepts_anything() {
         assert_eq!(server_cert_verifier(true, None), CertVerifier::Insecure);
+    }
+
+    #[test]
+    fn windows_scale_with_ram_unless_configured() {
+        const M: u64 = 1024 * 1024;
+        let auto = |mem| resolve_windows(super::super::ReceiveWindows::default(), mem);
+        // 64 MB router: 4 MiB ceiling, initials clamped under it.
+        assert_eq!(
+            auto(Some(64 * M)),
+            Windows {
+                initial_stream: 4 * M,
+                max_stream: 4 * M,
+                initial_conn: 4 * M,
+                max_conn: 4 * M
+            }
+        );
+        // 128 MB: 8 MiB.
+        assert_eq!(auto(Some(128 * M)).max_conn, 8 * M);
+        // Plenty of RAM / unknown: the stock windows.
+        for mem in [Some(4096 * M), None] {
+            assert_eq!(
+                auto(mem),
+                Windows {
+                    initial_stream: 8 * M,
+                    max_stream: 16 * M,
+                    initial_conn: 20 * M,
+                    max_conn: 24 * M
+                }
+            );
+        }
+        // Configured values win over the RAM scaling.
+        let cfg = super::super::ReceiveWindows {
+            max_conn: Some(32 * M),
+            initial_stream: Some(M),
+            ..Default::default()
+        };
+        let w = resolve_windows(cfg, Some(64 * M));
+        assert_eq!(
+            (w.initial_stream, w.max_stream, w.max_conn),
+            (M, 16 * M, 32 * M)
+        );
+        // An explicit max_stream above max_conn clamps to the ceiling —
+        // the advertised conn ≥ stream invariant holds either way.
+        let cfg = super::super::ReceiveWindows {
+            max_stream: Some(20 * M),
+            max_conn: Some(4 * M),
+            ..Default::default()
+        };
+        let w = resolve_windows(cfg, None);
+        assert_eq!(w.max_stream, 4 * M);
+        assert_eq!(w.initial_stream, 4 * M);
     }
 
     #[test]

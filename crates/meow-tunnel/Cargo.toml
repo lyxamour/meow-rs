@@ -25,7 +25,22 @@ uuid = { workspace = true }
 serde = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
+# `SockRef::peek` — a raw `recv(..., MSG_PEEK)` for the non-unix
+# peek-sniff arm, which must bypass tokio's readiness machinery (under
+# IOCP a half-close can leave none behind).
+socket2 = { workspace = true }
 time = { workspace = true }
+# `BytesMut`/`Bytes` — the WG zero-copy relay scratch (relay.rs's
+# `Scratch::BytesMut`, perf-7 P7-1).
+bytes = { workspace = true }
+# `poll_read_buf` — fills a `BytesMut`'s uninitialized spare capacity
+# straight from the reader, so the zero-copy path needs no per-fill
+# memset (the `unsafe` boundary lives inside tokio-util).
+tokio-util = { workspace = true, features = ["io"] }
+
+# The relay splices socket-to-socket traffic (`relay::splice`).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
 
 [[bench]]
 name = "udp_bench"
@@ -45,11 +60,13 @@ meow-trie = { workspace = true }
 criterion = { workspace = true }
 dashmap = { workspace = true }
 ipnet = { workspace = true }
-meow-config = { workspace = true }
+meow-config = { workspace = true, features = ["gost-plugin"] }
 meow-rules = { workspace = true }
-serde_yaml = { workspace = true }
+serde-saphyr = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The statistics tests record into a real traffic ledger.
+meow-common = { workspace = true, features = ["traffic-ledger"] }
 
 [lints]
 workspace = true

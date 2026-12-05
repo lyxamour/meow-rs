@@ -8,18 +8,26 @@ A high-performance Rust implementation of the [mihomo](https://github.com/MetaCu
 
 Beyond mihomo, meow keeps [`dialer-proxy` chains](#dialer-proxy-chains) working when a member of the dialer group can pass its URL test but not reach the chained server, and keeps a [logbook](#logbook) of what the engine did (reloads, provider failures, crashes, chained nodes going down) that survives restarts.
 
+## Apps
+
+meow-rs is the engine of the meow apps:
+
+- **Android** -- [meow-android](https://github.com/meow-rs/meow-android): [Google Play](https://play.google.com/store/apps/details?id=io.github.madeye.meow), [GitHub Releases](https://github.com/meow-rs/meow-android/releases/latest)
+- **iOS, iPadOS and Apple TV** -- [meow-ios](https://github.com/meow-rs/meow-ios): [App Store](https://apps.apple.com/us/app/meow-smart-vpn/id6778303404), [TestFlight public beta](https://testflight.apple.com/join/HSptQN3h)
+- **Homebrew CLI** -- `brew install meow` installs both `meow` and `meow-cli`
+
 ## Features
 
 ### Proxy Protocols
 - **Shadowsocks** -- TCP and UDP relay, AEAD and stream ciphers (aes-256-gcm, chacha20-ietf-poly1305, etc.)
-- **Trojan** -- TLS 1.2/1.3 (BoringSSL), SNI, optional skip-cert-verify
+- **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
 - **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
 - **VLESS** -- Plain VLESS and XTLS-Vision splice; TLS, WebSocket, gRPC, H2, HTTPUpgrade transports
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports
 - **HTTP** -- HTTP CONNECT outbound proxy with optional TLS and basic auth
 - **SOCKS5** -- SOCKS5 outbound proxy with optional TLS and auth
 - **Snell** -- v3/v4/v5/v6 TCP, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5); v4–v6 connection reuse; v6 `default` / `unshaped` / `unsafe-raw` modes
-- **AnyTLS** -- AnyTLS outbound (`anytls` feature; in the `full` bundle, so the release binaries include it)
+- **AnyTLS** -- AnyTLS outbound plus `listeners: type: anytls` server inbound (v1/v2 sessions, multi-user, multi-address bind, UDP-over-TCP v2; `anytls`/`listener-anytls` features, both in the `full` bundle, so the release binaries include them)
 - **Direct** -- Direct connection to destination
 - **Reject** -- Drop connections (with configurable behavior)
 
@@ -128,6 +136,7 @@ Logic composition rules (AND, OR, NOT) are also supported for combining conditio
 - **HTTP Proxy** -- HTTP CONNECT and plain HTTP forwarding
 - **SOCKS5** -- SOCKS5 with optional authentication
 - **Transparent Proxy (TProxy)** -- Kernel-level traffic interception via nftables (Linux) or pf (macOS)
+- **AnyTLS** -- mihomo-compatible `type: anytls` server inbound (TLS via BoringSSL or explicit `allow-insecure` plaintext opt-in, multi-user `users:`, comma-separated multi-address `listen`, UDP-over-TCP v2 through the rules engine). See [docs/specs/listener-anytls.md](docs/specs/listener-anytls.md)
 - **TUN / Wintun** -- L3 inbound (`tun:`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meow.exe`, and the binary also embeds a copy to extract if the sidecar is missing
 
 ### Transparent Proxy
@@ -235,7 +244,7 @@ The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes tra
 
 ```mermaid
 flowchart TD
-    inbound["Inbound listeners<br/>Mixed / HTTP / SOCKS5 / TProxy"] --> tunnel["Tunnel<br/>routing, relay, connection stats"]
+    inbound["Inbound listeners<br/>Mixed / HTTP / SOCKS5 / TProxy / AnyTLS"] --> tunnel["Tunnel<br/>routing, relay, connection stats"]
     api["REST API + Web UI<br/>Axum"] --> tunnel
     api --> runtime["Runtime state<br/>config, subscriptions, proxy groups, rules"]
     runtime --> tunnel
@@ -256,16 +265,17 @@ flowchart TD
 | `meow-rules` | Rule matching engine and parser |
 | `meow-dns` | DNS resolver, cache, DNS snooping, server |
 | `meow-tunnel` | Core routing, TCP/UDP relay, statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy) |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/AnyTLS) |
 | `meow-config` | YAML configuration parsing, subscription fetcher, config persistence |
 | `meow-api` | REST API (Axum) + embedded web UI |
 | `meow-app` | CLI entry point |
+| `meow-cli` | `meow-cli`: controls a running meow over the REST API |
 
 ## Quick Start
 
 ### Build
 
-Requires Rust 1.89+ (the workspace pins `rust-version = "1.89"` and CI enforces it via a dedicated MSRV job). `rust-toolchain.toml` additionally pins the default channel rustup uses in the checkout, so CI and local builds share one toolchain.
+Requires Rust 1.91+ (the workspace pins `rust-version = "1.91"` and CI enforces it via a dedicated MSRV job). `rust-toolchain.toml` additionally pins the default channel rustup uses in the checkout, so CI and local builds share one toolchain.
 
 ```bash
 cargo build --release
@@ -400,6 +410,20 @@ http://127.0.0.1:9090/ui
 ```
 
 From the **Subscriptions** tab you can add a Clash subscription URL to import proxies, groups, and rules automatically.
+
+### Control it from the shell
+
+`meow-cli` ships beside `meow` in the desktop release archives (Windows, macOS, Linux on x86_64 and aarch64) and drives the same REST API. On the machine meow runs on, as the same user, it needs no options: once `external-controller` is up, meow writes its address and secret to a file only that user can read, and meow-cli reads it.
+
+```bash
+./target/release/meow-cli status
+./target/release/meow-cli group select "Proxy" "HK 01"
+./target/release/meow-cli conn list --filter youtube
+```
+
+`--controller` and `--config` (which reads `external-controller` and `secret` from a config) point it elsewhere.
+
+`--json` prints the API's answers for scripts. Those archives also carry an agent skill in `skills/meow-cli/` that teaches a coding agent to use it; `meow-cli skill` prints its `SKILL.md`. See the [meow-cli guide](https://meow-rs.github.io/meow-rs/guide/meow-cli).
 
 ### Use the Proxy
 

@@ -107,6 +107,20 @@ Not shipping in M2 (explicitly): `armv7-musl` (covered by aarch64 for M2
 priorities), `mips-musl` (big-endian is vanishing), Windows,
 macOS-universal, any glibc target. Those are future releases.
 
+**Amendment — `armv7-musl` now ships** (PR #744, 2026-10).
+`armv7-unknown-linux-musleabihf` is built and published as a static musl
+binary. The M2 reason above was prioritization, but the "cannot be built
+with TLS at all" note in `build.yml` did hold for the `cargo zigbuild`
+path: musl 1.2.x headers declare `time_t` 64-bit on 32-bit targets
+(time64/Y2038) while Rust's `libc` crate types it as `i32`, so bindgen
+emits 64-bit signatures and `boring` fails to compile (E0308) — and
+zig-linked static armv7 binaries were unreliable under QEMU in testing.
+A real musl cross toolchain container builds the target statically; the
+same time64-vs-`libc` disagreement there is bridged by a one-line cast in
+`boring` (`meow-rs` never calls `set_time`). It carries no cap here —
+`minimal_budget_bytes` is 0 (informational) until someone measures the
+`minimal` feature set on it; if a cap is wanted, §6 applies as usual.
+
 **Why mipsel is soft for M2:** roadmap §M2 item 3 names mipsel-musl
 explicitly, but the current tree has zero mipsel build infrastructure
 and no way to functionally validate a mipsel binary (no QEMU runner,
@@ -125,7 +139,7 @@ targets) after release build with the workspace defaults from §3.
 
 | Target | `minimal` cap | `default` cap |
 |--------|--------------:|--------------:|
-| `aarch64-unknown-linux-musl` | **8 MiB** (8 388 608 B) | **18 MiB** (18 874 368 B) |
+| `aarch64-unknown-linux-musl` | **8.5 MiB** (8 912 896 B) | **18 MiB** (18 874 368 B) |
 | `mipsel-unknown-linux-musl` | **7 MiB** (7 340 032 B) | **16 MiB** (16 777 216 B) |
 | `x86_64-unknown-linux-musl` | **8 MiB** (8 388 608 B) | **20 MiB** (20 971 520 B) |
 
@@ -144,7 +158,8 @@ headroom across M2 feature growth.
 - **aarch64 `minimal` = 8 MiB.** Slightly looser — aarch64 codegen is ~8%
   fatter than mipsel on the same LLVM IR, and most aarch64 routers have
   ≥ 64 MiB storage. 8 MiB is headroom for one new small protocol in M2+
-  without a budget amendment.
+  without a budget amendment. *(Raised to 8.5 MiB — see the 2026-11-30
+  addendum.)*
 - **`default` = 16–20 MiB.** M1 current binary is ~14–17 MiB across
   x86_64 targets (engineer-b to measure and fill into
   `docs/benchmarks/hardware.md`). Budgets sit 10–20% above M1 tip to
@@ -213,7 +228,9 @@ A soft-target overrun is a signal, not a block.
 
 Per-PR CI also measures and posts for all three targets, but does NOT
 fail the build (same as perf — feature PRs can carry temporary size
-regressions that land after an optimisation PR follows).
+regressions that land after an optimisation PR follows). *Amended
+2026-10-28: per-PR CI now fails on a hard-cap overrun; see the addendum
+at the end.*
 
 ### 5. Size attribution — `cargo-bloat` on every release
 
@@ -329,7 +346,7 @@ risk. Soft caps rot into "fail next release" every release.
 
 Fail every PR that grows any cap. **Rejected.** Legitimate refactors
 briefly grow size before a follow-up optimisation lands. Release-tag gate
-is the right level (§4).
+is the right level (§4). *Reversed by the 2026-10-28 addendum.*
 
 ## Migration
 
@@ -377,6 +394,297 @@ architect commitment, the `Cargo.toml` flags are the implementation.
 - **Dynamic linking option** (bring-your-own-libc for glibc targets).
   We are explicitly static-musl in M2; revisit if a distro packager
   asks.
+
+## Addendum (2026-10-28): the hard gate also runs on pull requests
+
+§4 put the gate on the release workflow and A.6 rejected a per-PR gate.
+In practice the gate already runs on every merge: `alpha.yml` runs
+`build.yml`, which holds the size check, on each push to `main`. A PR
+that crosses a hard cap therefore turns `main` red right after it
+merges, not at the next tag. #802 did this on 2026-10-26: it took the
+aarch64-musl `minimal` binary past 8,388,608 B, and Alpha on `main`
+stayed red, blocking the release, until #833 brought the binary to
+7,875,512 B on 2026-10-28.
+
+The `size` job in `test.yml` now runs the same `minimal` build on each
+pull request's merge commit and applies the same check. It reads the
+cap and gate class from the target's entry in `build.yml`, so the two
+checks cannot drift apart. It covers aarch64-unknown-linux-musl, the
+only target `build.yml` gates today. The PR check rejects nothing new:
+a PR it fails would have broken `main`. It only moves the failure
+before the merge.
+
+A.6's case, a change that grows the binary before a follow-up shrinks
+it, goes through §6: the PR carries a cap amendment, and the follow-up
+can bring the cap back down with a reduction amendment.
+
+## Addendum (2026-10-29): `ss` built-in SIP003 plugins split into per-plugin features
+
+`meow-proxy`'s `ss` feature used to enable every in-process SIP003 plugin
+transport at once: `simple-obfs`/`obfs`, `v2ray-plugin`, `gost-plugin`,
+`shadow-tls`, `restls`, `jls` (plus the already-separate `kcptun` and
+`ech-tls-tunnel` features). The `minimal` bundle exists to satisfy this
+ADR's binary-size caps, and its `ss` contract only needs the two
+transports that cover the dominant deployments — `simple-obfs` and
+`v2ray-plugin` (§1 names the SS + `v2ray-plugin` story; `simple-obfs`
+ships inside `ss` as the second transport). Carrying `gost-plugin`
+(ws+TLS+smux), `shadow-tls`, `restls` and `jls` (each a `meow-transport`
+layer plus its parser and tests) in `minimal` spends size budget on
+plugins a minimal operator never configures.
+
+The `ss` built-in-plugin contract therefore narrows to `simple-obfs`/`obfs`
++ `v2ray-plugin`. The four heavier built-in SIP003 transports become
+opt-in cargo features — `gost-plugin`, `shadow-tls`, `restls`, `jls` —
+each implying `ss` (and its `meow-transport` layer for the TLS ones;
+`gost-plugin` also implies `mux` because its `mux:` option defaults to
+true), and each re-bundled into `default`/`full` so release binaries are
+unchanged.
+
+Disabled plugin names stay **reserved**: `is_builtin_sip003_plugin` lists
+every built-in name unconditionally, and `ShadowsocksAdapter::new` answers
+a compiled-out name with a clean `Config` error ("not compiled into this
+build; rebuild with `--features <feat>`") instead of falling through to
+the external `Plugin::start` subprocess path. `kcptun` and
+`ech-tls-tunnel` get the same explicit error arm, closing their
+pre-existing fallthrough (a disabled `kcptun`/`ech-tls-tunnel` used to
+reach the external SIP003 spawn path). At config load the failing node
+keeps its slot as an unavailable placeholder — the same contract the
+compiled-out `trusttunnel` type already keeps — so `-t`, boot,
+`PUT /configs` and provider refreshes all read the file identically, and
+a `select` group, an explicit `MATCH` target or a `dialer-proxy` chain
+naming the node fails its dials with the feature-named error rather than
+sliding traffic to a sibling or DIRECT. Liveness-checked groups
+(`fallback`, `url-test`, `load-balance`) skip the dead entry like any
+unavailable member — the placeholder deliberately does not pin those.
+
+Consequences:
+
+- `minimal` (`ss` + `trojan` + `dns-server` + `listener-mixed`) no longer
+  compiles the four plugin transports — a `plugin: gost-plugin` node in a
+  minimal build stays bound dead and every dial through it reports the
+  feature-named error.
+- `default`/`full` feature sets are unchanged: every release binary keeps
+  all built-in plugins, so the default-build measurements carry over.
+- The nightly feature-powerset job groups the four new features
+  (`--group-features`), keeping the meow-proxy depth-4 leg count at 1788
+  instead of 3676.
+
+## Addendum (2026-11-12): WireGuard (Phase-1) — §6 amendment
+
+**Feature**: `wireguard` (meow-proxy, meow-wireguard)
+
+**Measurement plan**: After the feature PR merges, measure stripped aarch64-linux-musl
+release binary with and without `--features wireguard` using:
+```
+cargo build --release --target aarch64-unknown-linux-musl --features full
+strip target/.../meow && wc -c meow
+```
+Compare to the last recorded `default`/`full` baseline in this document.
+
+**Expected delta**: ~400–600 KiB for smoltcp + meow-wireguard (no ring; RustCrypto
+crates already counted in the baseline via SS/snell/hysteria2 deps).
+
+**Budget posture**: If the delta breaches the `full`-profile cap, the amendment
+shall raise the cap by the measured delta rounded up to the nearest 512 KiB, with
+a note that the cap reflects WireGuard's smoltcp stack.
+
+**Minimal posture**: The `minimal` build must remain below its cap. Verified by
+the CI step "minimal build size check" gating on the unchanged minimal cap.
+
+## Addendum (2026-11-21): `simple-obfs`/`obfs` + `v2ray-plugin` leave `minimal` — `ss` carries no plugins
+
+The 2026-10-29 addendum kept `simple-obfs`/`obfs` and `v2ray-plugin` inside
+plain `ss`, on the §1 rationale that SS + v2ray-plugin + TLS + ws is the
+dominant router deployment. Incremental growth on this branch then tipped
+the aarch64-musl `minimal` binary 10.6 KB over the 8 MiB hard cap
+(8,399,176 B vs 8,388,608 B measured on the reference host), and the two
+plugin surfaces contribute ~18.7 KB of symbols (`simple_obfs` 13.4 KB +
+`v2ray_plugin` 5.3 KB). Pruning them restores the budget; per §6 the cap
+itself is not amended — the bundle contract is what changed.
+
+`ss` now carries *no* built-in plugin transport. Two opt-in features
+restore them — `ss-obfs` (implies `ss` + `meow-transport/simple-obfs`) and
+`ss-v2ray-plugin` (implies `ss`) — symmetric across `meow-proxy`,
+`meow-config` and `meow-app`, and re-bundled into `default`/`full`, so
+release binaries are unchanged. A `plugin: obfs`/`simple-obfs`/
+`v2ray-plugin` node under a build without the feature binds the same dead
+placeholder the 2026-10-29 mechanism provides, with the dial reason naming
+`ss-obfs`/`ss-v2ray-plugin`.
+
+One name is special-cased: `obfs-local` is the SIP003 *binary* spelling,
+not a built-in, so it stays off `is_builtin_sip003_plugin`. With `ss-obfs`
+compiled in it keeps its external-subprocess semantics (spawn suppressed
+under `-t`, still gated by provider `allow-external-plugin`); compiled out
+it joins `FEATURE_GATED_PLUGINS` — the adapter reports the missing
+`ss-obfs` feature before `Plugin::start`, and the dry-run/policy/provider
+classification stops treating the name as spawnable. An `ss`-only build
+therefore cannot be tricked into spawning an obfs binary the operator
+deliberately pruned.
+
+Consequences:
+
+- `minimal` (`ss` + `trojan` + `dns-server` + `listener-mixed`) drops
+  ~19 KB back under the 8 MiB cap; `full`/`default` keep both plugins.
+- Generic `plugin:`/`plugin-opts:` parsing and SIP003 opts serialization
+  stay unconditional — that plumbing is shared by every plugin, built-in
+  or external.
+- `snell` and `listener-shadowsocks` keep their own
+  `meow-transport/simple-obfs` activation — their obfs is a server/snell
+  concern, not the SS plugin surface this prunes.
+
+## Addendum (2026-11-21): C-dep unwind tables + zstd default features — two mechanism-level trims
+
+Two independent size reductions measured and landed on the same
+`aarch64-musl minimal` leg this ADR gates (zigbuild, `lto=fat,
+strip=true, codegen-units=1, panic=abort, opt-level="z"`):
+
+- `zstd` workspace dep → `default-features = false`. zstd 0.14
+  default-enables `legacy` (the v0.1–v0.7 frame decoders), `arrays` and
+  `zdict_builder`; `ZSTD_decompress` keeps a dispatch slot for the
+  legacy decoders so they survive LTO even though meow only ever
+  produces/consumes current-version frames via `zstd::encode_all` and
+  `zstd::stream::Decoder`. **−125,632 B** in-tree (measured on top of
+  the unwind-flags build; earlier isolated A/B measured −130,752 B).
+  `Cargo.lock` unchanged — features are not recorded there.
+- `.cargo/config.toml` `[env]` sets target-qualified
+  `CFLAGS_<triple>`/`CXXFLAGS_<triple>` to
+  `-fno-unwind-tables -fno-asynchronous-unwind-tables` (+ `-fno-exceptions`
+  for CXX) for `aarch64_unknown_linux_musl` and
+  `x86_64_unknown_linux_musl`. panic=abort already keeps rustc from
+  emitting unwind tables for workspace crates, but every C dep compiles
+  with toolchain defaults. Both C-build frontends honour the env vars —
+  the cc crate reads them directly, and cmake-rs merges them into its
+  `-DCMAKE_C_FLAGS`/`-DCMAKE_CXX_FLAGS` args — so boring-sys, zstd-sys,
+  libmimalloc-sys, ring and blake3 all compile table-free with no
+  wrapper scripts or vendored patches (`flags.make` and per-object
+  section scans verified). Measured: **−163,272 B on aarch64-musl**
+  (8,290,952 → 8,127,680; per section: .eh_frame −117.6 KB,
+  .eh_frame_hdr −25.2 KB, .gcc_except_table −12.4 KB, plus ~7.8 KB of
+  dead landing-pad `.text`), **−170,312 B on x86_64-musl**
+  (10,054,968 → 9,884,656; .eh_frame −126.6 KB, .eh_frame_hdr
+  −25.7 KB, .gcc_except_table −11.5 KB).
+
+Dropping `legacy` is a deliberate rejection boundary whose blast radius
+is narrower than the version list suggests. A legacy frame could only
+ever decompress on the streaming paths — an `MRS!`-wrapped payload, or
+a whole-file upstream `.mrs` opened by `UpstreamRuleSetReader`
+(convert-ruleset) — and `ZSTD_decompressLegacyStream` accepts just
+v0.4–v0.7, answering v0.1–v0.3 with `version_unsupported`; every other
+entry point (rule_set's `ZSTD_MAGIC` dispatch, geosite's `MRS!`/`.dat`
+split) refused the bytes before any decode. What the follow-up changes
+is the diagnosis: `mrs_parser::legacy_zstd_version` sniffs the first
+frame's magic ahead of the decoder at every entry point (`FD 2F B5 1E`
+for v0.1, which wrote the word big-endian; `NN B5 2F FD` for
+v0.2–v0.7), so all seven versions report "unsupported legacy zstd
+frame (v0.N, pre-1.0 format); regenerate the file with a current zstd
+version" instead of a bare "unknown frame descriptor" or a
+format-mismatch — a legacy frame later in a concatenated stream still
+takes the generic error. No public mrs/geosite feed ships pre-0.8
+frames, so the reachable surface stays private/archived rulesets.
+Failure handling is unchanged per surface: an HTTP provider's payload
+defect — including the on-disk cache offline `-t` parses without
+fetching, so a green `-t` proves nothing about the remote body —
+registers the provider empty in both modes (recorded in the logbook);
+a local `file:`/`inline:` payload defect is a config defect, rejected
+under `strict` and dropping the provider under lenient; a geosite DB
+logs an error and loads as absent. Nothing crashes and nothing
+degrades silently.
+
+The combined head-of-branch result is 8,002,048 B — the aarch64
+`minimal` cap is unchanged and now has ~377 KiB of headroom.
+
+Residual unwind data (~1.1 MiB on aarch64: .eh_frame 893 KB +
+.eh_frame_hdr 276 KB + .gcc_except_table 9 KB) is **not** C-side and
+these flags cannot reach it: prebuilt std-family rlib objects ship
+.eh_frame (locally compiled workspace rlibs emit none — panic=abort is
+already effective there), and zig's bundled musl objects keep theirs.
+Removing that needs `-Zbuild-std` (nightly — the workspace pins stable)
+or upstream zig changes; post-link `objcopy --remove-section` is not a
+workaround because the payload lives inside `PT_LOAD` segments (the
+file shrank by only 232 B in a direct experiment). `RUSTFLAGS=
+-Cforce-unwind-tables=no` was also verified a no-op here — the Rust
+side already emits nothing.
+
+One debugging trade-off is accepted with the flag trim: musl C objects
+ship no unwind tables, so a crash inside boringssl/zstd/ring/blake3
+cannot be walked by DWARF unwind — a debugger may still reconstruct a
+partial backtrace via frame-pointer/prologue heuristics, but a complete
+trace needs a rebuild that keeps the unwind tables and debug symbols
+(e.g. via the packager opt-out in `docs/benchmarks/binary-size.md`).
+
+## Addendum (2026-11-22): `ss-obfs` returns to `minimal`
+
+The 2026-11-21 addendum pruned both `ss-obfs` and `ss-v2ray-plugin` out of
+`minimal` to restore the 8 MiB cap; the C-dep unwind-table + zstd trims
+that landed the same day bought back ~289 KB. Operator demand for the
+dominant SIP003 transport makes `obfs` worth that headroom, so `minimal`
+now carries `ss-obfs` (`ss + meow-transport/simple-obfs`) again while
+`ss-v2ray-plugin` and the heavier plugins stay out.
+
+Measured on the reference host (zigbuild, same release profile):
+**8,213,192 B** — 175,416 B under the 8,388,608 B cap; per §6 the cap is
+unchanged, only the bundle contents moved.
+
+Consequences:
+
+- `minimal` (`ss` + `ss-obfs` + `trojan` + `dns-server` +
+  `listener-mixed`) accepts `plugin: obfs`/`simple-obfs`/`obfs-local`
+  nodes again; `plugin: v2ray-plugin` keeps the dead-placeholder +
+  feature-named dial error (`--features ss-v2ray-plugin`).
+- `full`/`default` are unchanged — both features were already bundled
+  there.
+
+## Addendum (2026-11-30): aarch64 `minimal` cap raised to 8.5 MiB — §6 amendment for `dns.respect-rules` (#1014)
+
+The first §6 amendment that moves a cap rather than the bundle. The
+feature: `dns.respect-rules` (#1014), mihomo's `DnsRespectRules` — untagged
+`nameserver`/`fallback`/`nameserver-policy` entries dial through the rule
+engine, so `GEOIP,CN,DIRECT` keeps a domestic resolver on the local link
+while `8.8.8.8` rides a node.
+
+**Measurements.** aarch64-unknown-linux-musl `minimal`, stripped, CI's
+zig-0.13.0 zigbuild leg: `main` (`acb7ab24`) 8,386,464 B — 2,144 B of
+headroom; the feature branch's merge result 8,402,272 B — 13,664 B over
+the 8 MiB cap, a +15,808 B delta. The x86_64-gnu minimal A/B measures the
+same feature at +29,280 B. Symbol attribution (`nm -S` on unstripped
+builds) spreads the cost across `parse_dns`, the unfenced proxy-server
+resolution path, `RulesDialer` and the client's UDP dial: no single blob,
+so trimming the feature itself under the cap is not realistic — the
++15,808 B delta exceeds the 2,144 B of headroom by 13,664 B however it
+is spent.
+
+**Why the cap moves this time.** Every earlier addendum held the 8 MiB
+number and paid for growth out of dead weight: psl (−570,176 B), zstd's
+legacy decoders plus the C-side unwind tables (−288,904 B), the SIP003
+plugin split. That well is dry — the residual unwind payload lives in
+prebuilt std-family rlib objects, reachable only with nightly
+`-Zbuild-std`, which the pinned stable toolchain rules out, and the
+remaining candidates all excise live functionality: the regex unicode tables (a matching-semantics
+divergence from Go's RE2), the proxy-provider stack §1 assumed was gated
+but never was (a bundle surgery that deserves its own amendment), DoH/DoT
+upstreams (a regression on exactly the routers this profile serves).
+Feature-gating `respect-rules` itself out of `minimal` fails the same
+test: rule-routed DNS is the embedded use case the profile exists for.
+
+**Why aarch64 can absorb it.** 8 MiB is the one cap in the §2 table not
+derived from hardware: mipsel's 7 MiB is the 16 MiB-flash budget, while
+aarch64's rationale (§2) is headroom discipline on devices with ≥ 64 MiB
+storage. 8.5 MiB changes nothing about which devices the binary fits; it
+re-states the discipline the number was actually encoding.
+
+**New number.** Applying the WireGuard addendum's rounding rule — the
+measured delta rounded up to the nearest 512 KiB — 8,388,608 + 524,288 =
+**8,912,896 B (8.5 MiB)**. `build.yml`'s `minimal_budget_bytes` moves
+with it, keeping the PR gate and the release gate on one value. mipsel's
+hardware-derived 7 MiB and both `default` caps are unchanged. The
+x86_64 `minimal` table row is also unchanged: it carries no gate
+(`minimal_budget_bytes: 0`), and its measured minimal already exceeds
+8 MiB — a pre-existing divergence this amendment does not take on.
+
+**Ratchet note.** The honest direction for this number is down, not up:
+a future bundle trim — the never-landed proxy-provider gating is the
+largest documented candidate — should recover it through §6's reduction
+path rather than leave the headroom parked.
 
 ## References
 

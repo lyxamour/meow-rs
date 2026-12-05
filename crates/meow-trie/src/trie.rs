@@ -13,7 +13,9 @@
 //!
 //! Semantics (unchanged): `exact` beats `*.` (one extra label) beats `.`
 //! (any depth) at the deepest matching node; `+.x` is `*.x` and `.x`
-//! together; first insert wins per (node, kind).
+//! together; first insert wins per (node, kind) under [`DomainTrie::insert`]
+//! — [`DomainTrie::insert_overwrite`] makes the LAST insert win instead
+//! (mihomo `node.setData` parity, used by the nameserver-policy builder).
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -40,6 +42,18 @@ enum MatchKind {
     Exact,
     Star,
     Dot,
+}
+
+/// Slot-write policy distinguishing [`DomainTrie::insert`] from
+/// [`DomainTrie::insert_overwrite`].
+#[derive(Clone, Copy)]
+enum InsertMode {
+    /// `Option::get_or_insert`: the first insert into a (node, kind) slot
+    /// wins; later inserts into the same slot are dropped.
+    FirstWins,
+    /// Direct assignment: the last insert into a slot wins — mihomo's
+    /// `node.setData` overwrite semantics.
+    Overwrite,
 }
 
 // ---------------------------------------------------------------------------
@@ -447,7 +461,40 @@ impl<T: Clone + 'static> DomainTrie<T> {
         }
     }
 
+    /// Insert `data` under `domain`; when a key lands on an
+    /// already-occupied (node, kind) slot the FIRST insert wins.
+    ///
+    /// Trailing dots are stripped, as `search` strips them from queries,
+    /// so a fully qualified key like `example.com.` is stored and matched
+    /// as `example.com`. A key that is only dots is rejected (`false`).
+    ///
+    /// Insert-side case folding is `str::to_lowercase` (full Unicode),
+    /// while `search`'s case-insensitive path folds ASCII only — a key
+    /// like `Ä.x` is stored as `ä.x`, so a query containing `Ä` misses
+    /// and already-lowercase `ä.x` hits (inherited asymmetry; real IDN
+    /// input arrives as punycode).
+    ///
+    /// On a sealed trie the call is a silent no-op that still returns
+    /// `true` and bumps the internal `len` counter — `is_empty` can
+    /// then report `false` for a trie whose writes were all dropped
+    /// (inherited accounting quirk: finish inserting before `seal`).
     pub fn insert(&mut self, domain: &str, data: T) -> bool {
+        self.insert_inner(domain, data, InsertMode::FirstWins)
+    }
+
+    /// Like [`Self::insert`] — same validation, same lowercasing, same `+.`
+    /// dual-slot write — except a collision on a (node, kind) slot is won
+    /// by the LAST insert (direct overwrite; mihomo `node.setData`
+    /// parity). The nameserver-policy builder uses this so that two keys
+    /// colliding on one slot resolve to the document-last key.
+    ///
+    /// Like [`Self::insert`], a call on a sealed trie is silently
+    /// ignored — it still returns `true` and bumps `len`, though.
+    pub fn insert_overwrite(&mut self, domain: &str, data: T) -> bool {
+        self.insert_inner(domain, data, InsertMode::Overwrite)
+    }
+
+    fn insert_inner(&mut self, domain: &str, data: T, mode: InsertMode) -> bool {
         let trimmed = domain.trim();
         let lowered: Cow<'_, str> = if trimmed
             .bytes()
@@ -457,45 +504,56 @@ impl<T: Clone + 'static> DomainTrie<T> {
         } else {
             Cow::Borrowed(trimmed)
         };
+        // Trailing dots go from the base domain, as `search` drops them
+        // from queries: `example.com.` would otherwise end in an empty
+        // label no query can reach (issue #822). The prefix forms below
+        // are parsed first, so `+.`/`*.`/`.` stay rejected.
         let domain = &*lowered;
-        if domain.is_empty() {
+        if domain.trim_end_matches('.').is_empty() {
             return false;
         }
 
+        // Upstream `+.` (domain.go Insert): the apex domain itself plus
+        // subdomains at any depth — i.e. the bare path AND the `""`
+        // dot-wildcard path. Exact + Dot reproduces that; a Star entry would
+        // be redundant because Dot already covers depth >= 1.
         if let Some(rest) = domain.strip_prefix("+.") {
+            let rest = rest.trim_end_matches('.');
             if rest.is_empty() {
                 return false;
             }
-            self.insert_into_tree(rest, data.clone(), MatchKind::Star);
-            self.insert_into_tree(rest, data, MatchKind::Dot);
+            self.insert_into_tree(rest, data.clone(), MatchKind::Exact, mode);
+            self.insert_into_tree(rest, data, MatchKind::Dot, mode);
             self.len += 2;
             return true;
         }
 
         if let Some(rest) = domain.strip_prefix("*.") {
+            let rest = rest.trim_end_matches('.');
             if rest.is_empty() {
                 return false;
             }
-            self.insert_into_tree(rest, data, MatchKind::Star);
+            self.insert_into_tree(rest, data, MatchKind::Star, mode);
             self.len += 1;
             return true;
         }
 
         if let Some(rest) = domain.strip_prefix('.') {
+            let rest = rest.trim_end_matches('.');
             if rest.is_empty() {
                 return false;
             }
-            self.insert_into_tree(rest, data, MatchKind::Dot);
+            self.insert_into_tree(rest, data, MatchKind::Dot, mode);
             self.len += 1;
             return true;
         }
 
-        self.insert_into_tree(domain, data, MatchKind::Exact);
+        self.insert_into_tree(domain.trim_end_matches('.'), data, MatchKind::Exact, mode);
         self.len += 1;
         true
     }
 
-    fn insert_into_tree(&mut self, base_domain: &str, value: T, kind: MatchKind) {
+    fn insert_into_tree(&mut self, base_domain: &str, value: T, kind: MatchKind, mode: InsertMode) {
         let TrieState::Building(builder) = &mut self.state else {
             return;
         };
@@ -505,15 +563,17 @@ impl<T: Clone + 'static> DomainTrie<T> {
             node = builder.child_or_insert(node, label);
         }
         let slot = &mut builder.nodes[node as usize];
-        match kind {
-            MatchKind::Exact => {
-                slot.exact.get_or_insert(value);
+        let slot = match kind {
+            MatchKind::Exact => &mut slot.exact,
+            MatchKind::Star => &mut slot.star,
+            MatchKind::Dot => &mut slot.dot,
+        };
+        match mode {
+            InsertMode::FirstWins => {
+                slot.get_or_insert(value);
             }
-            MatchKind::Star => {
-                slot.star.get_or_insert(value);
-            }
-            MatchKind::Dot => {
-                slot.dot.get_or_insert(value);
+            InsertMode::Overwrite => {
+                *slot = Some(value);
             }
         }
     }
@@ -727,7 +787,11 @@ mod proptests {
         fn matches(&self, query: &str) -> bool {
             let q = query.to_lowercase();
             for pat in &self.patterns {
-                if let Some(rest) = pat.strip_prefix("*.") {
+                if let Some(rest) = pat.strip_prefix("+.") {
+                    if q == rest || q.ends_with(&format!(".{rest}")) {
+                        return true;
+                    }
+                } else if let Some(rest) = pat.strip_prefix("*.") {
                     if let Some(prefix) = q.strip_suffix(&format!(".{rest}")) {
                         if !prefix.is_empty() && !prefix.contains('.') {
                             return true;
@@ -757,7 +821,7 @@ mod proptests {
         #[test]
         fn matches_naive_reference(
             patterns in proptest::collection::vec(
-                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
+                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\+\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
                 1..=20,
             ),
             queries in proptest::collection::vec(
@@ -783,7 +847,7 @@ mod proptests {
         #[test]
         fn matches_naive_reference_zst(
             patterns in proptest::collection::vec(
-                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
+                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\+\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
                 1..=20,
             ),
             queries in proptest::collection::vec(
@@ -812,7 +876,7 @@ mod proptests {
         #[test]
         fn sealed_matches_unsealed(
             patterns in proptest::collection::vec(
-                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
+                "[a-z]{1,5}(\\.[a-z]{1,5}){0,3}|\\*\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\+\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}|\\.[a-z]{1,5}(\\.[a-z]{1,5}){0,2}",
                 1..=20,
             ),
             queries in proptest::collection::vec(
@@ -849,6 +913,25 @@ mod tests {
         assert_eq!(trie.search("foo.com"), None);
     }
 
+    /// Issue #822: a fully qualified key (`example.com.`) is reachable, in
+    /// every key form, and a dots-only key is rejected.
+    #[test]
+    fn trailing_dot_keys_are_reachable() {
+        let mut trie = DomainTrie::new();
+        assert!(trie.insert("exact.test.", 1));
+        assert!(trie.insert("*.star.test.", 2));
+        assert!(trie.insert("+.plus.test..", 3));
+        assert_eq!(trie.search("exact.test"), Some(&1));
+        assert_eq!(trie.search("exact.test."), Some(&1));
+        assert_eq!(trie.search("a.star.test"), Some(&2));
+        assert_eq!(trie.search("plus.test"), Some(&3));
+        assert_eq!(trie.search("a.b.plus.test."), Some(&3));
+        assert!(!trie.insert(".", 4));
+        assert!(!trie.insert("...", 4));
+        trie.seal();
+        assert_eq!(trie.search("exact.test"), Some(&1));
+    }
+
     #[test]
     fn test_wildcard() {
         let mut trie = DomainTrie::new();
@@ -872,6 +955,7 @@ mod tests {
     fn test_plus_wildcard() {
         let mut trie = DomainTrie::new();
         trie.insert("+.example.com", 1);
+        assert_eq!(trie.search("example.com"), Some(&1));
         assert_eq!(trie.search("www.example.com"), Some(&1));
         assert_eq!(trie.search("a.b.example.com"), Some(&1));
     }
@@ -1025,6 +1109,74 @@ mod tests {
         assert_eq!(trie.search("example.com"), Some(&1));
         assert_eq!(trie.search("foo.example.com"), Some(&2));
         assert_eq!(trie.search("a.b.example.com"), Some(&3));
+        assert_eq!(trie.search("other.com"), None);
+    }
+
+    #[test]
+    fn insert_overwrite_last_writer_wins_same_slot() {
+        // `+.x` writes BOTH the Exact and the Dot slot of `x`, so `x` and
+        // `+.x` collide on the Exact slot — under overwrite mode the
+        // document-last key wins it.
+        let mut trie = DomainTrie::new();
+        trie.insert_overwrite("example.com", 1);
+        trie.insert_overwrite("+.example.com", 2);
+        assert_eq!(trie.search("example.com"), Some(&2));
+        assert_eq!(trie.search("a.example.com"), Some(&2));
+
+        let mut trie = DomainTrie::new();
+        trie.insert_overwrite("+.example.com", 2);
+        trie.insert_overwrite("example.com", 1);
+        assert_eq!(trie.search("example.com"), Some(&1));
+        assert_eq!(trie.search("a.example.com"), Some(&2));
+
+        // `.x` and `+.x` collide on the Dot slot.
+        let mut trie = DomainTrie::new();
+        trie.insert_overwrite(".example.com", 1);
+        trie.insert_overwrite("+.example.com", 2);
+        assert_eq!(trie.search("a.example.com"), Some(&2));
+        assert_eq!(trie.search("example.com"), Some(&2));
+    }
+
+    #[test]
+    fn insert_overwrite_does_not_change_insert_semantics() {
+        // Mixing modes: `insert` keeps first-wins even against a slot an
+        // `insert_overwrite` wrote; `insert_overwrite` overwrites a slot an
+        // `insert` wrote.
+        let mut trie = DomainTrie::new();
+        trie.insert_overwrite("example.com", 1);
+        trie.insert("example.com", 2);
+        assert_eq!(trie.search("example.com"), Some(&1));
+
+        let mut trie = DomainTrie::new();
+        trie.insert("example.com", 2);
+        trie.insert_overwrite("example.com", 1);
+        assert_eq!(trie.search("example.com"), Some(&1));
+    }
+
+    #[test]
+    fn insert_overwrite_validates_and_lowercases_like_insert() {
+        let mut trie = DomainTrie::new();
+        assert!(!trie.insert_overwrite("", 1));
+        assert!(!trie.insert_overwrite("+.", 1));
+        assert!(!trie.insert_overwrite("*.", 1));
+        assert!(!trie.insert_overwrite(".", 1));
+        assert!(trie.is_empty());
+
+        assert!(trie.insert_overwrite("Example.COM", 1));
+        assert_eq!(trie.search("example.com"), Some(&1));
+        assert_eq!(trie.search("EXAMPLE.COM"), Some(&1));
+    }
+
+    #[test]
+    fn insert_overwrite_ignored_after_seal() {
+        // Same convention as `insert`: a sealed trie silently ignores
+        // further inserts — the doc comment on `insert_overwrite` pins it.
+        let mut trie = DomainTrie::new();
+        trie.insert("example.com", 1);
+        trie.seal();
+        trie.insert_overwrite("example.com", 2);
+        trie.insert_overwrite("other.com", 3);
+        assert_eq!(trie.search("example.com"), Some(&1));
         assert_eq!(trie.search("other.com"), None);
     }
 }

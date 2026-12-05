@@ -1,9 +1,13 @@
-use crate::relay::{copy_bidirectional_buf_tracked, RELAY_BUF_SIZE};
+use crate::relay::{
+    copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
+    RELAY_BUF_SIZE,
+};
 use crate::statistics::Statistics;
-use crate::tunnel::{ResolvedTarget, TunnelInner};
+use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use meow_common::conn_note;
 use meow_common::conn_notes::{self, ConnNotes};
-use meow_common::{with_dial_timeout, Metadata, ProxyAdapter, ProxyConn};
+use meow_common::traffic_ledger::Route;
+use meow_common::{with_dial_timeout, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes};
 use smallvec::{smallvec, SmallVec};
 use smol_str::SmolStr;
 use std::sync::Arc;
@@ -73,6 +77,37 @@ fn connection_chain(adapter: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec
     chain
 }
 
+/// The leaf proxy `adapter` dials through for `metadata` — the
+/// `chains[0]` [`connection_chain`] would record, without building it —
+/// or `None` when `adapter` is no group and dials itself.
+pub(crate) fn leaf_proxy(
+    adapter: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> Option<Arc<dyn meow_common::Proxy>> {
+    let mut leaf = None;
+    let mut next = adapter.unwrap_proxy(metadata, false);
+    for _ in 0..MAX_CHAIN_HOPS {
+        let Some(hop) = next else {
+            break;
+        };
+        next = hop.unwrap_proxy(metadata, false);
+        leaf = Some(hop);
+    }
+    leaf
+}
+
+/// The member that carries the `dialer-proxy` hop of the leaf `adapter`
+/// dials through for `metadata` (see [`ProxyAdapter::dialer_hop`]).
+pub(crate) fn dialer_hop(
+    adapter: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> Option<Arc<dyn meow_common::Proxy>> {
+    match leaf_proxy(adapter, metadata) {
+        Some(leaf) => leaf.dialer_hop(metadata),
+        None => adapter.dialer_hop(metadata),
+    }
+}
+
 /// A `chains` list read the way it was decided — rule target first, the
 /// leaf that dials last: `Proxy → Auto → HK-01`.
 struct PolicyPath<'a>(&'a [Arc<str>]);
@@ -89,6 +124,45 @@ impl std::fmt::Display for PolicyPath<'_> {
     }
 }
 
+/// What a dial-error line names: the rule's target and, behind a group,
+/// the node its dial went through (`Proxy → HK-01`), since the group's
+/// name alone hides which member failed.
+struct DialVia<'a> {
+    target: &'a str,
+    leaf: Option<Arc<dyn Proxy>>,
+}
+
+impl<'a> DialVia<'a> {
+    /// `pick` is the member the dial's automatic group committed to
+    /// ([`meow_proxy::group::watch_dial_pick`]); without one (a selector
+    /// over a node, or no group at all) the leaf is read the way
+    /// [`connection_chain`] reads it.
+    fn new(
+        adapter: &'a dyn ProxyAdapter,
+        pick: Option<Arc<dyn Proxy>>,
+        metadata: &Metadata,
+    ) -> Self {
+        let leaf = match pick {
+            Some(pick) => leaf_proxy(pick.as_ref(), metadata).or(Some(pick)),
+            None => leaf_proxy(adapter, metadata),
+        };
+        Self {
+            target: adapter.name(),
+            leaf,
+        }
+    }
+}
+
+impl std::fmt::Display for DialVia<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.target)?;
+        if let Some(leaf) = &self.leaf {
+            write!(f, " → {}", leaf.name())?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> ConnectionGuard<'a> {
     fn track_named(
         stats: &'a Statistics,
@@ -97,7 +171,15 @@ impl<'a> ConnectionGuard<'a> {
         rule_payload: SmolStr,
         adapter: &dyn ProxyAdapter,
     ) -> Self {
-        if let Some(counters) = stats.begin_headless_connection() {
+        let route = || {
+            let leaf = leaf_proxy(adapter, metadata);
+            let leaf: &dyn ProxyAdapter = match &leaf {
+                Some(leaf) => leaf.as_ref(),
+                None => adapter,
+            };
+            Some(stats.route(stats.proxy_name(leaf.name()), leaf.dialer_hop(metadata)))
+        };
+        if let Some(counters) = stats.begin_headless_connection(metadata, route) {
             return Self {
                 stats,
                 key: ConnectionKey::Headless,
@@ -114,6 +196,7 @@ impl<'a> ConnectionGuard<'a> {
             rule_payload,
             chains,
             ConnNotes::current(),
+            || dialer_hop(adapter, metadata),
         );
         Self {
             stats,
@@ -133,7 +216,13 @@ impl<'a> ConnectionGuard<'a> {
     ) -> Self {
         // Obtain the handle before publishing the entry. A concurrent DELETE
         // must cancel this exact handle, even before its first poll.
-        let (key, counters) = if let Some(counters) = stats.begin_headless_connection() {
+        let headless = stats.begin_headless_connection(&metadata, || {
+            Some(Route {
+                policy: Arc::clone(chains.first()?),
+                via: None,
+            })
+        });
+        let (key, counters) = if let Some(counters) = headless {
             (ConnectionKey::Headless, counters)
         } else {
             let (id, counters) = stats.track_connection_with_counters(
@@ -142,6 +231,7 @@ impl<'a> ConnectionGuard<'a> {
                 rule_payload,
                 chains,
                 ConnNotes::current(),
+                || None,
             );
             (ConnectionKey::Api(id), counters)
         };
@@ -270,6 +360,19 @@ pub async fn handle_tcp(
     route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
 }
 
+/// [`handle_tcp`] for an inbound that hands over a kernel socket with a
+/// known original destination (the TUN's system stack). The
+/// name sniff peeks instead of reading, so no prefix is replayed and a
+/// DIRECT relay splices in the kernel.
+pub async fn handle_tcp_socket(
+    tunnel: &TunnelInner,
+    mut conn: tokio::net::TcpStream,
+    mut metadata: Metadata,
+) {
+    crate::sniff::sniff_unnamed_peek(tunnel, &conn, &mut metadata).await;
+    route_inbound_tcp(tunnel, &mut conn, metadata, &[]).await;
+}
+
 /// Route a decrypted inbound TCP connection through the rule engine and relay
 /// it to the matched proxy.
 ///
@@ -319,6 +422,11 @@ pub async fn handle_tcp(
 /// When the tunnel records connection notes, the whole lifetime runs inside
 /// the connection's [`ConnNotes`] scope, so the resolver and adapters note
 /// into it too.
+///
+/// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
+/// kernel on Linux and Android (see [`copy_bidirectional_buf_tracked_splice`]).
+///
+/// [`copy_bidirectional_buf_tracked_splice`]: crate::copy_bidirectional_buf_tracked_splice
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -326,7 +434,7 @@ pub async fn route_inbound_tcp<C>(
     metadata: Metadata,
     prefix: &[u8],
 ) where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let notes = inner.connection_notes();
     ConnNotes::scope(
@@ -336,13 +444,31 @@ pub async fn route_inbound_tcp<C>(
     .await;
 }
 
+/// The inbound's socket when the listener hands over a bare `TcpStream`.
+fn inbound_tcp_view<C: std::any::Any>(conn: &C) -> Option<&tokio::net::TcpStream> {
+    (conn as &dyn std::any::Any).downcast_ref()
+}
+
+/// The inbound's owned-`Bytes` write path when the listener hands over a
+/// boxed [`ProxyConn`] that has one — WireGuard's `WgStream`, boxed by the
+/// WG listener (`meow-listener/src/wireguard/actor.rs`) — so the relay can
+/// move its bulk buffer into the conn without `copy_from_slice`
+/// (perf-7 P7-1). Anything else — bare sockets, the remote's `dyn
+/// ProxyConn` — answers `None` and the direction stays on `poll_write`
+/// or splice.
+fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBytes> {
+    (conn as &mut dyn std::any::Any)
+        .downcast_mut::<Box<dyn ProxyConn>>()
+        .and_then(|c| c.write_bytes())
+}
+
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
     conn: &mut C,
     mut metadata: Metadata,
     prefix: &[u8],
 ) where
-    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     if conn_notes::recording() {
         note_inbound(&metadata);
@@ -373,12 +499,15 @@ async fn route_inbound_tcp_scoped<C>(
     };
 
     info!(
-        "{} --> {} match {}({}) using {}",
+        "{} --> {} match {} using {}",
         metadata.source_address(),
         metadata.remote_address(),
-        target.rule_name,
-        target.rule_payload,
-        target.adapter.name()
+        MatchedRule::new(
+            &target.rule_name,
+            &target.rule_payload,
+            target.adapter.name()
+        ),
+        UsingProxy::new(target.adapter.as_ref(), &metadata)
     );
 
     // `route` pins this generation's dialer registry across the dial —
@@ -419,7 +548,11 @@ async fn route_inbound_tcp_scoped<C>(
                 proxy.adapter_type()
             );
             let started = std::time::Instant::now();
-            let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+                proxy.name(),
+                proxy.dial_tcp(&metadata),
+            ))
+            .await;
             // All chained front hops resolved during the dial — release the
             // generation pin before entering the relay loop.
             drop(route.take());
@@ -450,11 +583,13 @@ async fn route_inbound_tcp_scoped<C>(
                             .stats
                             .record_upload(&up, prefix.len() as meow_common::atomic::Int);
                     }
-                    match copy_bidirectional_buf_tracked(
+                    match copy_bidirectional_buf_tracked_wg(
                         conn,
-                        &mut remote,
+                        &mut *remote,
                         &mut buf_up,
                         &mut buf_dn,
+                        (inbound_tcp_view, proxy_conn_tcp_view),
+                        (inbound_write_bytes_view, proxy_conn_write_bytes_view),
                         |n| {
                             inner
                                 .stats
@@ -465,6 +600,7 @@ async fn route_inbound_tcp_scoped<C>(
                                 .stats
                                 .record_download(&dn, n as meow_common::atomic::Int);
                         },
+                        inner.tcp_idle_timeout(),
                     )
                     .await
                     {
@@ -480,10 +616,13 @@ async fn route_inbound_tcp_scoped<C>(
                         }
                         Err(e) => {
                             debug!(
-                                "{} {} relay error: {}",
+                                "{} {} relay error ({:?}): {} (up={} down={})",
                                 metadata.conn_type,
                                 metadata.remote_address(),
-                                e
+                                e.kind(),
+                                e,
+                                guard.counters().upload_bytes(),
+                                guard.counters().download_bytes(),
                             );
                             conn_note!(Relay, "Ended with an error: {e}");
                         }
@@ -491,9 +630,10 @@ async fn route_inbound_tcp_scoped<C>(
                 }
                 Err(e) => {
                     warn!(
-                        "{} {} dial error: {}",
+                        "{} {} dial error using {}: {}",
                         metadata.conn_type,
                         metadata.remote_address(),
+                        DialVia::new(proxy.as_ref(), pick, &metadata),
                         e
                     );
                     conn_note!(
@@ -579,13 +719,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
+            tunnel.reload_routing(
+                Default::default(),
+                vec![],
+                Default::default(),
+                None,
+                Default::default()
+            ),
             1
         );
         // Same configuration and mode across multiple reloads: a boolean
         // running flag (or config equality) must not admit the old decision.
         assert_eq!(
-            tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
+            tunnel.reload_routing(
+                Default::default(),
+                vec![],
+                Default::default(),
+                None,
+                Default::default()
+            ),
             0
         );
         assert!(late
@@ -625,7 +777,13 @@ mod tests {
         assert_eq!(tunnel.statistics().snapshot(), (123, 0));
 
         assert_eq!(
-            tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
+            tunnel.reload_routing(
+                Default::default(),
+                vec![],
+                Default::default(),
+                None,
+                Default::default()
+            ),
             1
         );
         assert!(guard
@@ -633,7 +791,13 @@ mod tests {
             .await
             .is_none());
         assert_eq!(
-            tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
+            tunnel.reload_routing(
+                Default::default(),
+                vec![],
+                Default::default(),
+                None,
+                Default::default()
+            ),
             0
         );
     }
@@ -654,7 +818,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
+            tunnel.reload_routing(
+                Default::default(),
+                vec![],
+                Default::default(),
+                None,
+                Default::default()
+            ),
             1
         );
         assert!(old.run_until_closed(async { "dial" }).await.is_none());
@@ -684,6 +854,149 @@ mod tests {
         assert_eq!(stats.close_all_connections_counted(), 0);
     }
 
+    /// Leaf stub for the route map: a name plus the `AdapterType` a
+    /// built leaf would report — enough for `track_named`'s chain and the
+    /// reload's dns-leaf filter.
+    struct TypedLeaf {
+        name: &'static str,
+        ty: meow_common::AdapterType,
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyAdapter for TypedLeaf {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            self.ty
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            Err(meow_common::MeowError::NotSupported("stub".to_string()))
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("stub".to_string()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            static H: std::sync::OnceLock<meow_common::ProxyHealth> = std::sync::OnceLock::new();
+            H.get_or_init(meow_common::ProxyHealth::new)
+        }
+    }
+
+    impl Proxy for TypedLeaf {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// A flow committed to a `type: dns` leaf survives a cold reload on
+    /// BOTH tracking paths: its conn is an in-process pipe that re-reads
+    /// the shared resolver cell per query — the swap itself cannot
+    /// strand it. An ordinary leaf's flow is still cancelled, and the
+    /// dns-committed flow closes once the leaf is retyped or dropped from
+    /// the new map (issue #974 review).
+    #[tokio::test]
+    async fn cold_reload_spares_dns_leaf_flows() {
+        for headless in [false, true] {
+            let tunnel = test_tunnel();
+            if headless {
+                tunnel.statistics().set_headless();
+            }
+            let inner = tunnel.inner();
+            let dns_leaf = TypedLeaf {
+                name: "dns-out",
+                ty: meow_common::AdapterType::Dns,
+            };
+            let node = TypedLeaf {
+                name: "node",
+                ty: meow_common::AdapterType::Socks5,
+            };
+            let dns_flow = inner
+                .tcp_admission()
+                .track_named(&metadata(), "MATCH".into(), "".into(), &dns_leaf)
+                .unwrap();
+            let node_flow = inner
+                .tcp_admission()
+                .track_named(&metadata(), "MATCH".into(), "".into(), &node)
+                .unwrap();
+
+            let map: std::collections::HashMap<SmolStr, Arc<dyn Proxy>> =
+                std::collections::HashMap::from([
+                    (
+                        "dns-out".into(),
+                        Arc::new(TypedLeaf {
+                            name: "dns-out",
+                            ty: meow_common::AdapterType::Dns,
+                        }) as Arc<dyn Proxy>,
+                    ),
+                    (
+                        "node".into(),
+                        Arc::new(TypedLeaf {
+                            name: "node",
+                            ty: meow_common::AdapterType::Socks5,
+                        }) as Arc<dyn Proxy>,
+                    ),
+                ]);
+            assert_eq!(
+                tunnel.reload_routing(map, vec![], Default::default(), None, Default::default()),
+                1,
+                "headless={headless}: only the ordinary flow cancels"
+            );
+            assert!(node_flow.run_until_closed(async { "dial" }).await.is_none());
+            assert_eq!(
+                dns_flow.run_until_closed(async { "dial" }).await,
+                Some("dial"),
+                "headless={headless}: the dns-committed flow rides through"
+            );
+
+            // Same name retyped — it is no longer a dns leaf, so the
+            // exemption ends and the flow closes like any other.
+            let retyped: std::collections::HashMap<SmolStr, Arc<dyn Proxy>> =
+                std::collections::HashMap::from([(
+                    "dns-out".into(),
+                    Arc::new(TypedLeaf {
+                        name: "dns-out",
+                        ty: meow_common::AdapterType::Socks5,
+                    }) as Arc<dyn Proxy>,
+                )]);
+            assert_eq!(
+                tunnel.reload_routing(
+                    retyped,
+                    vec![],
+                    Default::default(),
+                    None,
+                    Default::default()
+                ),
+                1,
+                "headless={headless}: a retyped leaf loses the exemption"
+            );
+            assert!(dns_flow
+                .run_until_closed(async { panic!("closed flow must not dial") })
+                .await
+                .is_none());
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_registration_cannot_escape_cold_reload() {
         for headless in [false, true] {
@@ -707,7 +1020,13 @@ mod tests {
                         )
                     });
                     start.wait();
-                    tunnel.reload_routing(Default::default(), vec![], None, Default::default());
+                    tunnel.reload_routing(
+                        Default::default(),
+                        vec![],
+                        Default::default(),
+                        None,
+                        Default::default(),
+                    );
                     registration.join().unwrap()
                 });
                 if let Some(guard) = guard.as_ref() {
@@ -877,7 +1196,12 @@ mod tests {
 
     fn noted_tunnel(rules: Vec<Box<dyn meow_common::Rule>>) -> crate::Tunnel {
         let tunnel = test_tunnel();
-        tunnel.update_routing(Default::default(), rules, Default::default());
+        tunnel.update_routing(
+            Default::default(),
+            rules,
+            Default::default(),
+            Default::default(),
+        );
         tunnel.set_connection_notes(true);
         tunnel
     }
@@ -917,6 +1241,58 @@ mod tests {
             socket.write_all(&buf).await.unwrap();
         });
         addr
+    }
+
+    /// A bare socket inbound relayed to DIRECT moves its bulk in the
+    /// kernel: both directions open a splice pipe, and the echo comes back
+    /// intact.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn socket_inbound_to_direct_is_spliced() {
+        use crate::relay::splice::OPENED;
+        use tokio::io::AsyncReadExt;
+        const LEN: usize = 1 << 20;
+
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            Default::default(),
+            vec![rule("MATCH,DIRECT")],
+            Default::default(),
+            Default::default(),
+        );
+        let server = echo_server().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, inbound) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let (mut client, mut inbound) = (client.unwrap(), inbound.unwrap().0);
+        let before = OPENED.with(std::cell::Cell::get);
+
+        let sent: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let client_side = async {
+            let (mut rd, mut wr) = client.split();
+            let send = async {
+                wr.write_all(&sent).await.unwrap();
+                wr.shutdown().await.unwrap();
+            };
+            let mut echoed = Vec::new();
+            let ((), read) = tokio::join!(send, rd.read_to_end(&mut echoed));
+            read.unwrap();
+            echoed
+        };
+        let meta = Metadata {
+            dst_ip: Some(server.ip()),
+            dst_port: server.port(),
+            ..metadata()
+        };
+        let ((), echoed) = tokio::join!(
+            route_inbound_tcp(tunnel.inner(), &mut inbound, meta, &[]),
+            client_side
+        );
+
+        assert!(echoed == sent, "echoed bytes differ");
+        assert_eq!(OPENED.with(std::cell::Cell::get) - before, 2);
     }
 
     fn only_closed_notes(tunnel: &crate::Tunnel) -> Vec<String> {
@@ -963,6 +1339,7 @@ mod tests {
             Default::default(),
             vec![rule("MATCH,DIRECT")],
             Default::default(),
+            Default::default(),
         );
         let server = echo_server().await;
         let meta = Metadata {
@@ -972,6 +1349,196 @@ mod tests {
         };
         route_one(&tunnel, meta).await;
         assert!(tunnel.statistics().recently_closed().is_empty());
+    }
+
+    fn assert_no_path_token_leak(text: &str) {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        assert!(
+            !text.contains(PATH_TOKEN),
+            "the diagnostic leaks the full path query credential: {text}"
+        );
+        for window in PATH_TOKEN.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !text.contains(fragment),
+                "the diagnostic leaks fragment {fragment:?} of the path query credential: {text}"
+            );
+        }
+    }
+
+    /// A malformed GOST path becomes the dead placeholder's dial reason.
+    /// Drive the real routing entry, not the adapter directly: both the
+    /// tunnel's dial WARN and the connection's closing Dial note must carry
+    /// the field failure without the query credential (codex r4).
+    #[test]
+    fn gost_path_dial_warn_and_note_never_carry_query_credential() {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        let yaml = format!(
+            "connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"
+        );
+        let logs = capture_info(async {
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
+            let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+            let tunnel = test_tunnel();
+            tunnel.update_routing(
+                rebuilt.proxies,
+                rebuilt.rules,
+                Default::default(),
+                Default::default(),
+            );
+            tunnel.set_connection_notes(true);
+            let meta = Metadata {
+                host: "gost-target.test".into(),
+                dst_port: 443,
+                ..metadata()
+            };
+            route_one(&tunnel, meta).await;
+
+            let notes = only_closed_notes(&tunnel).join("\n");
+            assert!(
+                notes.contains("Dialing gost-target.test:443 via gost-path"),
+                "the routed flow must dial the dead node, not slide past it: {notes}"
+            );
+            let failure = notes
+                .lines()
+                .find(|line| line.starts_with("Failed after "))
+                .unwrap_or_else(|| panic!("the failed dial must close with a Dial note: {notes}"));
+            assert!(failure.contains("invalid configuration"), "{notes}");
+            assert!(
+                failure.contains("'path' contains an invalid character"),
+                "{notes}"
+            );
+            assert_no_path_token_leak(&notes);
+        });
+        assert!(
+            logs.contains("proxies: 'gost-path' failed to parse"),
+            "the build warning must be present: {logs}"
+        );
+        assert!(
+            logs.contains("dial error using gost-path"),
+            "the routed dial warning must be present: {logs}"
+        );
+        assert_no_path_token_leak(&logs);
+    }
+
+    /// Run `f` on a current-thread runtime and return what it logged at
+    /// INFO and above. `with_default` is thread-local, so parallel tests in
+    /// this binary don't see each other's lines; see
+    /// [`crate::install_capture_fallback`] for the process-wide part.
+    fn capture_info(f: impl std::future::Future<Output = ()>) -> String {
+        crate::install_capture_fallback();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(f);
+        });
+        let captured = sink.0.lock().unwrap();
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+
+    /// The per-connection `match` line puts a payload-less rule's target in
+    /// the parentheses, the way `MATCH,DIRECT` reads in the config, rather
+    /// than leaving them empty; a rule with a payload shows the payload.
+    #[test]
+    fn match_log_line_names_the_target_of_a_rule_without_payload() {
+        let logs = capture_info(async {
+            let tunnel = test_tunnel();
+            tunnel.update_routing(
+                Default::default(),
+                vec![
+                    rule("DOMAIN-SUFFIX,cats.invalid,DIRECT"),
+                    rule("MATCH,DIRECT"),
+                ],
+                Default::default(),
+                Default::default(),
+            );
+            for host in ["cats.invalid", "dogs.invalid"] {
+                let meta = Metadata {
+                    host: host.into(),
+                    ..metadata()
+                };
+                route_one(&tunnel, meta).await;
+            }
+            // No rules at all: the tunnel's own fallback decision.
+            let meta = Metadata {
+                host: "birds.invalid".into(),
+                ..metadata()
+            };
+            route_one(&test_tunnel(), meta).await;
+        });
+        for line in [
+            "cats.invalid:443 match DomainSuffix(cats.invalid) using DIRECT",
+            "dogs.invalid:443 match Match(DIRECT) using DIRECT",
+            "birds.invalid:443 match Final(DIRECT) using DIRECT",
+        ] {
+            assert!(logs.contains(line), "no {line:?} in:\n{logs}");
+        }
+    }
+
+    /// A group target names the member the flow dials through in brackets,
+    /// as upstream's `Chain.String()` does: the outer group and the final
+    /// member, so `Proxy → Auto → DIRECT` logs `Proxy[DIRECT]`. The rule
+    /// part keeps the rule's own target.
+    #[test]
+    fn match_log_line_names_the_member_a_group_dials_through() {
+        let logs = capture_info(async {
+            let tunnel = test_tunnel();
+            let mut proxies = meow_config::rebuild_from_raw(&Default::default())
+                .unwrap()
+                .proxies;
+            let direct = Arc::clone(&proxies["DIRECT"]);
+            let auto: Arc<dyn meow_common::Proxy> =
+                Arc::new(meow_proxy::SelectorGroup::new("Auto", vec![direct]));
+            proxies.insert("Auto".into(), Arc::clone(&auto));
+            proxies.insert(
+                "Proxy".into(),
+                Arc::new(meow_proxy::SelectorGroup::new("Proxy", vec![auto])),
+            );
+            tunnel.update_routing(
+                proxies,
+                vec![rule("DOMAIN-SUFFIX,cats.invalid,Proxy"), rule("MATCH,Auto")],
+                Default::default(),
+                Default::default(),
+            );
+            for host in ["cats.invalid", "dogs.invalid"] {
+                let meta = Metadata {
+                    host: host.into(),
+                    ..metadata()
+                };
+                route_one(&tunnel, meta).await;
+            }
+        });
+        for line in [
+            "cats.invalid:443 match DomainSuffix(cats.invalid) using Proxy[DIRECT]",
+            "dogs.invalid:443 match Match(Auto) using Auto[DIRECT]",
+        ] {
+            assert!(logs.contains(line), "no {line:?} in:\n{logs}");
+        }
     }
 
     /// The case that motivated notes: an IP rule needs the destination IP,
@@ -1026,6 +1593,7 @@ mod tests {
             Default::default(),
             vec![rule("MATCH,DIRECT")],
             Default::default(),
+            Default::default(),
         );
         tunnel.set_connection_notes(true);
         let meta = Metadata {
@@ -1039,6 +1607,50 @@ mod tests {
         assert!(
             notes.contains(&format!("Fake IP {fake} maps to notes.test")),
             "{notes:?}"
+        );
+    }
+
+    /// A failed dial names the node behind the rule's group, not only the
+    /// group; a leaf target is named once.
+    #[test]
+    fn dial_error_names_the_node_a_group_dialed_through() {
+        let logs = capture_info(async {
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
+                "proxies:
+  - {name: HK-01, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: JP-01, type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: Auto, type: fallback, proxies: [HK-01, JP-01], url: 'http://probe.test/204', interval: 300}
+  - {name: Proxy, type: select, proxies: [Auto, JP-01]}
+",
+            )
+            .unwrap();
+            let proxies = meow_config::rebuild_from_raw(&raw).unwrap().proxies;
+            let tunnel = test_tunnel();
+            tunnel.update_routing(
+                proxies.clone(),
+                vec![
+                    rule("DOMAIN,leaf.invalid,JP-01"),
+                    Box::new(meow_rules::final_rule::FinalRule::new("Proxy")),
+                ],
+                Default::default(),
+                Default::default(),
+            );
+            for host in ["group.invalid", "leaf.invalid"] {
+                let meta = Metadata {
+                    host: host.into(),
+                    ..metadata()
+                };
+                route_one(&tunnel, meta).await;
+            }
+        });
+        assert!(
+            logs.contains("group.invalid:443 dial error using Proxy → HK-01: "),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("leaf.invalid:443 dial error using JP-01: "),
+            "{logs}"
         );
     }
 
@@ -1075,7 +1687,7 @@ mod tests {
     /// left a dashboard unable to tell which node a flow actually uses.
     #[tokio::test]
     async fn tracked_chain_names_each_group_selection_leaf_first() {
-        let raw: meow_config::raw::RawConfig = serde_yaml::from_str(
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
             "proxies:
   - {name: HK-01, type: socks5, server: 127.0.0.1, port: 1}
   - {name: JP-01, type: socks5, server: 127.0.0.1, port: 2}
@@ -1091,6 +1703,7 @@ proxy-groups:
         tunnel.update_routing(
             proxies.clone(),
             vec![Box::new(meow_rules::final_rule::FinalRule::new("Proxy"))],
+            Default::default(),
             Default::default(),
         );
 
@@ -1113,5 +1726,43 @@ proxy-groups:
         // A leaf selection records just the leaf behind the group.
         selector.set("DIRECT").await.unwrap();
         assert_eq!(tracked_chain(&tunnel).await, ["DIRECT", "Proxy"]);
+    }
+
+    /// The traffic ledger asks the leaf a flow's groups pick for the
+    /// member carrying its `dialer-proxy` hop, and that member follows the
+    /// front's own pick.
+    #[tokio::test]
+    async fn the_dialer_hop_is_the_leafs_front_member() {
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
+            "proxies:
+  - {name: daniel, type: socks5, server: 192.0.2.1, port: 1080, dialer-proxy: fast}
+  - {name: HK-01, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: HK-02, type: socks5, server: 127.0.0.1, port: 2}
+proxy-groups:
+  - {name: fast, type: select, proxies: [HK-01, HK-02]}
+  - {name: Proxy, type: select, proxies: [daniel, HK-01]}
+",
+        )
+        .unwrap();
+        let built = meow_config::rebuild_from_raw(&raw).unwrap();
+        let proxies = built.proxies;
+        let hop =
+            || dialer_hop(proxies["Proxy"].as_ref(), &metadata()).map(|hop| hop.name().to_owned());
+        assert_eq!(hop().as_deref(), Some("HK-01"));
+        proxies["fast"]
+            .selection()
+            .unwrap()
+            .set("HK-02")
+            .await
+            .unwrap();
+        assert_eq!(hop().as_deref(), Some("HK-02"));
+        proxies["Proxy"]
+            .selection()
+            .unwrap()
+            .set("HK-01")
+            .await
+            .unwrap();
+        assert_eq!(hop(), None);
+        drop(built.dialer_registry);
     }
 }

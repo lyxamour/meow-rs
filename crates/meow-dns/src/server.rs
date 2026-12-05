@@ -1,11 +1,15 @@
 use crate::resolver::{AddressLookupResult, Resolver};
+use crate::response_policy::ResponseAction;
 use futures::FutureExt;
 use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
+use tokio::net::TcpStream;
+use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 /// TTL stamped on regular (non-fake-IP) A/AAAA answers built by this server.
@@ -18,9 +22,16 @@ const DEFAULT_ANSWER_TTL_SECS: u32 = 60;
 /// client retries. Tests use a small cap so saturation is exercised
 /// deterministically.
 #[cfg(not(test))]
-const MAX_IN_FLIGHT: usize = 512;
+pub const MAX_IN_FLIGHT: usize = 512;
 #[cfg(test)]
-const MAX_IN_FLIGHT: usize = 8;
+pub const MAX_IN_FLIGHT: usize = 8;
+
+/// Bound idle/partial-frame connections separately from active DNS work.
+#[cfg(not(test))]
+const MAX_TCP_CONNECTIONS: usize = 128;
+#[cfg(test)]
+const MAX_TCP_CONNECTIONS: usize = 4;
+const TCP_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Minimal EDNS0 OPT pseudo-record (11 bytes) appended to responses when the
 /// query carried one in the additional section.  Windows DNS Client (used by
@@ -37,25 +48,59 @@ const OPT_RECORD: &[u8] = &[
     0x00, 0x00, // RDLENGTH: 0
 ];
 
-/// Shared resolver slot behind `RwLock<Arc<..>>` so a config reload can
-/// swap the generation every live server reads per query — no socket
-/// rebind, no in-flight query disruption (issue #514).
-pub type ResolverSlot = Arc<parking_lot::RwLock<Arc<Resolver>>>;
+/// One published resolver generation: the resolver itself plus whether
+/// the `dns:` section that produced it is enabled (issue #974). A
+/// `type: dns` outbound reads `enabled` to answer SERVFAIL on a disabled
+/// generation — `parse_dns` still builds a stub resolver there, and
+/// serving it would leak a real upstream dial. Availability rides in the
+/// same write as the resolver so a commit swaps both atomically.
+pub struct ResolverGen {
+    pub resolver: Arc<Resolver>,
+    pub enabled: bool,
+}
 
-/// Build a fresh slot holding `resolver`. Every component that should
-/// observe resolver hot-swaps (DNS servers, the built-in DIRECT adapter,
-/// the TUN loopback DNS) must share the *same* slot — pass clones of the
-/// returned `Arc`, not freshly wrapped copies of the resolver.
+/// Shared resolver slot behind `RwLock<ResolverGen>` so a config reload
+/// can swap the generation every live server reads per query — no socket
+/// rebind, no in-flight query disruption (issue #514).
+pub type ResolverSlot = Arc<parking_lot::RwLock<ResolverGen>>;
+
+/// Build a fresh slot holding `resolver` as an enabled generation. Every
+/// component that should observe resolver hot-swaps (DNS servers, the
+/// built-in DIRECT adapter, the TUN loopback DNS) must share the *same*
+/// slot — pass clones of the returned `Arc`, not freshly wrapped copies
+/// of the resolver.
 pub fn new_resolver_slot(resolver: Arc<Resolver>) -> ResolverSlot {
-    Arc::new(parking_lot::RwLock::new(resolver))
+    new_resolver_slot_state(resolver, true)
+}
+
+/// [`new_resolver_slot`] with an explicit `enabled` verdict — `parse_dns`
+/// uses it to mark the stub generation it still builds when `dns:` is
+/// absent or disabled, so a `type: dns` leaf answers SERVFAIL instead of
+/// dialling the stub's fallback upstream (issue #974).
+pub fn new_resolver_slot_state(resolver: Arc<Resolver>, enabled: bool) -> ResolverSlot {
+    Arc::new(parking_lot::RwLock::new(ResolverGen { resolver, enabled }))
+}
+
+/// The indirection a `type: dns` leaf resolves its live [`ResolverSlot`]
+/// through (issue #974): provider-sourced nodes are parsed before the
+/// DNS build installs a slot, and the objects persist across config
+/// rebuilds, so the adapter binds the cell the build populates rather
+/// than a slot alive at parse time. `None` inside — no resolver
+/// installed yet — means the leaf serves SERVFAIL, never a real upstream.
+pub type DnsOutboundCell = Arc<parking_lot::RwLock<Option<ResolverSlot>>>;
+
+/// A fresh, empty [`DnsOutboundCell`] — the config layer populates it
+/// with the tunnel's slot once a DNS build exists.
+pub fn new_dns_outbound_cell() -> DnsOutboundCell {
+    Arc::new(parking_lot::RwLock::new(None))
 }
 
 /// Outcome of [`DnsServer::try_answer_local`] — the synchronous probe the
 /// receive loop runs before dispatching a query (issue #515).
 #[derive(Debug)]
 pub enum LocalAnswer {
-    /// Fully answered from local state — send these bytes now.
-    Answer(Vec<u8>),
+    /// Fully answered from local state — send it per [`LocalResponse`].
+    Answer(LocalResponse),
     /// Malformed or otherwise unanswerable — drop silently, exactly what
     /// [`DnsServer::handle_query`]'s error path does, but without spending
     /// an in-flight permit or a task spawn on guaranteed-failure packets.
@@ -63,6 +108,38 @@ pub enum LocalAnswer {
     /// Needs the upstream pipeline (or a full `handle_query` pass) —
     /// dispatch a bounded task.
     Upstream,
+}
+
+/// A locally-decided answer: wire-ready bytes plus the deferred
+/// answer-hook work (`dns.nftset`) that must complete before they are
+/// sent. The hook can block on a netlink ack, so the caller runs `hook`
+/// off the receive loop — `response` goes out only after it completes;
+/// unrelated answers do not queue behind it.
+#[derive(Debug)]
+pub struct LocalResponse {
+    /// The response to put on the wire.
+    pub response: Vec<u8>,
+    /// Deferred hook work; `None` whenever no hook is installed.
+    pub hook: Option<crate::answer_hook::PendingHook>,
+}
+
+impl LocalResponse {
+    /// An answer with no hook work — the overwhelmingly common shape.
+    fn plain(response: Vec<u8>) -> Self {
+        Self {
+            response,
+            hook: None,
+        }
+    }
+}
+
+/// A synthesized response-rule answer: the wire response plus, when it
+/// carries an address record, the `(ip, ttl)` it emitted —
+/// `try_answer_local` hands that to the `dns.nftset` answer hook. Error
+/// replies report no emitted address.
+struct RuleAnswer {
+    response: Vec<u8>,
+    emitted: Option<(IpAddr, u32)>,
 }
 
 /// Simple DNS server that handles queries by forwarding to our resolver.
@@ -74,7 +151,7 @@ pub struct DnsServer {
 impl DnsServer {
     pub fn new(resolver: Arc<Resolver>, listen_addr: SocketAddr) -> Self {
         Self {
-            resolver: Arc::new(parking_lot::RwLock::new(resolver)),
+            resolver: new_resolver_slot(resolver),
             listen_addr,
         }
     }
@@ -93,14 +170,48 @@ impl DnsServer {
     /// `run()` fire-and-forget had no way to distinguish "listening" from
     /// "bind failed, every query will be dropped".
     pub async fn bind(&self) -> std::io::Result<BoundDnsServer> {
-        let socket = Arc::new(UdpSocket::bind(self.listen_addr).await?);
-        let bound = socket.local_addr().unwrap_or(self.listen_addr);
-        info!("DNS server listening on {bound}");
-        Ok(BoundDnsServer {
-            resolver: Arc::clone(&self.resolver),
-            socket,
-            dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        })
+        // Windows reserves excluded port ranges per protocol (Hyper-V/WINNAT):
+        // a port one protocol's allocator hands out can sit inside the
+        // other's exclusion, and when the two ranges partition the ephemeral
+        // space every same-direction retry fails identically — so :0
+        // attempts alternate which protocol picks the port. A configured
+        // port keeps its single fail-fast attempt; a bind failure on the
+        // picking protocol always surfaces (the OS never hands out a port
+        // it excludes for that protocol).
+        const BIND_ATTEMPTS: u32 = 8;
+        let mut last_err = None;
+        for attempt in 0..BIND_ATTEMPTS {
+            let pair = if attempt % 2 == 0 {
+                let socket = Arc::new(UdpSocket::bind(self.listen_addr).await?);
+                TcpListener::bind(socket.local_addr()?)
+                    .await
+                    .map(|tcp| (socket, tcp))
+            } else {
+                let tcp = TcpListener::bind(self.listen_addr).await?;
+                UdpSocket::bind(tcp.local_addr()?)
+                    .await
+                    .map(|udp| (Arc::new(udp), tcp))
+            };
+            match pair {
+                Ok((socket, tcp)) => {
+                    let bound = socket.local_addr()?;
+                    info!("DNS server listening on {bound}");
+                    return Ok(BoundDnsServer {
+                        resolver: Arc::clone(&self.resolver),
+                        socket,
+                        tcp: Some(tcp),
+                        dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    });
+                }
+                Err(error) => {
+                    if self.listen_addr.port() != 0 {
+                        return Err(error);
+                    }
+                    last_err = Some(error);
+                }
+            }
+        }
+        Err(last_err.expect("bind loop ran at least once"))
     }
 
     /// Bind and serve in one call. Kept for callers that await `run()`
@@ -114,6 +225,14 @@ impl DnsServer {
     pub async fn handle_query(
         data: &[u8],
         resolver: &Resolver,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::handle_query_charged(data, resolver, None).await
+    }
+
+    pub(crate) async fn handle_query_charged(
+        data: &[u8],
+        resolver: &Resolver,
+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         // Minimal DNS parsing: extract the query name and type
         if data.len() < 12 {
@@ -173,11 +292,12 @@ impl DnsServer {
         }
 
         // Non-address queries (TXT, MX, SRV, HTTPS, SOA, PTR, …) go through
-        // the same nameserver pipeline as A/AAAA — domain-gate → policy →
-        // main → fallback — and the upstream `Message` is relayed back on
-        // the wire with only per-hop identity rewritten. We deliberately
-        // stop short of fake-IP synthesis here: only address records ever
-        // get a synthetic answer.
+        // the same nameserver pipeline as A/AAAA — an `exclusive` policy
+        // match first, then domain-gate → policy → main → fallback — and
+        // the upstream `Message` is relayed back on the wire with only
+        // per-hop identity rewritten. We deliberately stop short of
+        // fake-IP synthesis here: only address records ever get a
+        // synthetic answer.
         if qtype != 1 && qtype != 28 {
             return Self::handle_generic_forward(
                 id,
@@ -189,6 +309,26 @@ impl DnsServer {
                 resolver,
             )
             .await;
+        }
+
+        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+        {
+            // A static-address answer feeds the nftset hook exactly like
+            // the hosts arm below — run it inline. Normally unreachable
+            // (`try_answer_local` answers matching rules first), but a
+            // resolver-generation swap mid-dispatch or a future caller
+            // skipping the probe must not skip the element add.
+            if let Some((addr, ttl)) = answer.emitted {
+                if let Some(work) = crate::answer_hook::pending(
+                    resolver,
+                    &domain,
+                    addr,
+                    std::time::Duration::from_secs(u64::from(ttl)),
+                ) {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+                }
+            }
+            return Ok(answer.response);
         }
 
         // Check hosts trie first. If the domain is present in the hosts table
@@ -208,15 +348,29 @@ impl DnsServer {
                 all_ips.iter().find(|ip| ip.is_ipv6()).copied()
             };
             return Ok(match ip {
-                Some(addr) => Self::build_response(
-                    id,
-                    data,
-                    flags,
-                    question_len,
-                    qtype,
-                    addr,
-                    DEFAULT_ANSWER_TTL_SECS,
-                ),
+                Some(addr) => {
+                    // The answer hook runs on the blocking pool (it can
+                    // wait on a netlink ack); awaiting it here keeps the
+                    // ordering — the element is in before this answer is
+                    // sent.
+                    if let Some(work) = crate::answer_hook::pending(
+                        resolver,
+                        &domain,
+                        addr,
+                        std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
+                    ) {
+                        crate::answer_hook::run_blocking(work, charge.clone()).await;
+                    }
+                    Self::build_response(
+                        id,
+                        data,
+                        flags,
+                        question_len,
+                        qtype,
+                        addr,
+                        DEFAULT_ANSWER_TTL_SECS,
+                    )
+                }
                 None => Self::build_noerror_empty(id, data, flags, question_len),
             });
         }
@@ -244,6 +398,9 @@ impl DnsServer {
 
         Ok(match lookup {
             AddressLookupResult::Answer(addr, ttl) => {
+                if let Some(work) = crate::answer_hook::pending(resolver, &domain, addr, ttl) {
+                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+                }
                 // Sub-second remainders round up to 1 — a 0-TTL answer means
                 // "never cache", which is stricter than the entry deserves.
                 let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
@@ -288,14 +445,22 @@ impl DnsServer {
             return LocalAnswer::Drop;
         }
         if flags & 0x7800 != 0 {
-            return LocalAnswer::Answer(Self::build_notimp(id, flags, arcount > 0));
+            return LocalAnswer::Answer(LocalResponse::plain(Self::build_notimp(
+                id,
+                flags,
+                arcount > 0,
+            )));
         }
         if qdcount == 0 {
             return LocalAnswer::Drop; // handle_query errs — silently dropped
         }
         // Same rule as handle_query: multi-question queries get FORMERR.
         if qdcount != 1 {
-            return LocalAnswer::Answer(Self::build_formerr(id, flags, arcount > 0));
+            return LocalAnswer::Answer(LocalResponse::plain(Self::build_formerr(
+                id,
+                flags,
+                arcount > 0,
+            )));
         }
         let Ok((domain, qtype, question_len)) = Self::parse_question(&data[12..]) else {
             // Parity with handle_query's per-error debug log — the inline
@@ -306,8 +471,37 @@ impl DnsServer {
         // Same rule as handle_query: only class IN is served.
         let qclass = u16::from_be_bytes([data[12 + question_len - 2], data[12 + question_len - 1]]);
         if qclass != 1 {
-            return LocalAnswer::Answer(Self::build_notimp(id, flags, arcount > 0));
+            return LocalAnswer::Answer(LocalResponse::plain(Self::build_notimp(
+                id,
+                flags,
+                arcount > 0,
+            )));
         }
+        // Response rules are checked BEFORE the A/AAAA gate: a REFUSED/
+        // NODATA/static-address verdict on a generic qtype (TXT, MX, …)
+        // is fully locally answerable, so it must never draw an upstream
+        // permit or queue behind a saturated in-flight pool — the same
+        // ordering `handle_generic_forward` keeps before forwarding
+        // (issue #974 review).
+        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+        {
+            return LocalAnswer::Answer(LocalResponse {
+                response: answer.response,
+                // A static-address answer emits an IP the client will
+                // connect to — `dns.nftset` must see it exactly like a
+                // hosts answer. NODATA/REFUSED and error answers emit no
+                // address; `pending` drops fake-IP answers by design.
+                hook: answer.emitted.and_then(|(addr, ttl)| {
+                    crate::answer_hook::pending(
+                        resolver,
+                        &domain,
+                        addr,
+                        std::time::Duration::from_secs(u64::from(ttl)),
+                    )
+                }),
+            });
+        }
+
         if qtype != 1 && qtype != 28 {
             // Generic queries escalate to the task path — the remaining
             // gates there (record-count FORMERR, hickory-parse FORMERR,
@@ -330,19 +524,40 @@ impl DnsServer {
                     all_ips.iter().find(|ip| ip.is_ipv6()).copied()
                 };
                 LocalAnswer::Answer(match ip {
-                    Some(addr) => Self::build_response(
+                    // The hook's `(domain, addr, ttl)` is captured for the
+                    // caller to run off the loop — the response bytes are
+                    // built here as usual.
+                    Some(addr) => LocalResponse {
+                        response: Self::build_response(
+                            id,
+                            data,
+                            flags,
+                            question_len,
+                            qtype,
+                            addr,
+                            DEFAULT_ANSWER_TTL_SECS,
+                        ),
+                        hook: crate::answer_hook::pending(
+                            resolver,
+                            &domain,
+                            addr,
+                            std::time::Duration::from_secs(u64::from(DEFAULT_ANSWER_TTL_SECS)),
+                        ),
+                    },
+                    None => LocalResponse::plain(Self::build_noerror_empty(
                         id,
                         data,
                         flags,
                         question_len,
-                        qtype,
-                        addr,
-                        DEFAULT_ANSWER_TTL_SECS,
-                    ),
-                    None => Self::build_noerror_empty(id, data, flags, question_len),
+                    )),
                 })
             } else if qtype == 28 && !resolver.ipv6_enabled() {
-                LocalAnswer::Answer(Self::build_noerror_empty(id, data, flags, question_len))
+                LocalAnswer::Answer(LocalResponse::plain(Self::build_noerror_empty(
+                    id,
+                    data,
+                    flags,
+                    question_len,
+                )))
             } else {
                 // lookup_*_local covers the remaining local decisions:
                 // hosts alias → upstream, fake-IP synthesis, and fresh
@@ -357,29 +572,32 @@ impl DnsServer {
                         LocalAnswer::Answer(match lookup {
                             AddressLookupResult::Answer(addr, ttl) => {
                                 let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
-                                Self::build_response(
-                                    id,
-                                    data,
-                                    flags,
-                                    question_len,
-                                    qtype,
-                                    addr,
-                                    ttl_secs,
-                                )
+                                LocalResponse {
+                                    response: Self::build_response(
+                                        id,
+                                        data,
+                                        flags,
+                                        question_len,
+                                        qtype,
+                                        addr,
+                                        ttl_secs,
+                                    ),
+                                    hook: crate::answer_hook::pending(resolver, &domain, addr, ttl),
+                                }
                             }
-                            AddressLookupResult::NoData => {
-                                Self::build_noerror_empty(id, data, flags, question_len)
-                            }
-                            AddressLookupResult::NxDomain => {
-                                Self::build_nxdomain(id, data, flags, question_len)
-                            }
+                            AddressLookupResult::NoData => LocalResponse::plain(
+                                Self::build_noerror_empty(id, data, flags, question_len),
+                            ),
+                            AddressLookupResult::NxDomain => LocalResponse::plain(
+                                Self::build_nxdomain(id, data, flags, question_len),
+                            ),
                             // Local probes never yield `Failed` today (they
                             // produce `Upstream` instead); kept so a future
                             // `Decided` variant can't silently change wire
                             // semantics.
-                            AddressLookupResult::Failed => {
-                                Self::build_servfail(id, data, flags, question_len)
-                            }
+                            AddressLookupResult::Failed => LocalResponse::plain(
+                                Self::build_servfail(id, data, flags, question_len),
+                            ),
                         })
                     }
                     crate::resolver::LocalLookup::Upstream(_) => LocalAnswer::Upstream,
@@ -424,54 +642,16 @@ impl DnsServer {
         // successful `parse_question` over `query[12..]`.
         debug_assert!(12 + question_len <= query.len());
 
-        // The declared record counts feed a `Vec::with_capacity` inside
-        // the hickory decode. A datagram cannot physically hold more
-        // resource records than `len / 11` (one-byte root name plus the
-        // 10-byte record header), so an impossible count is malformed
-        // input — FORMERR before the decoder reserves megabytes for it.
-        // The wire outcome is identical either way: hickory fails the
-        // same packet at record-read EOF.
-        let arcount = u16::from_be_bytes([query[10], query[11]]);
-        let declared_records = u16::from_be_bytes([query[6], query[7]]) as usize
-            + u16::from_be_bytes([query[8], query[9]]) as usize
-            + arcount as usize;
-        // `query.len() - 12 - question_len` == remaining record-region bytes.
-        if declared_records * 11 > query.len() - 12 - question_len {
-            return Ok(Self::build_formerr(id, flags, arcount > 0));
-        }
-
-        // Parse the inbound query before spending an upstream round-trip:
-        // the question echo, RD/CD request bits and EDNS presence all come
-        // from it. A query hickory rejects where `parse_question` succeeded
-        // (duplicate OPT, OPT outside the additional section, malformed
-        // trailing records — RFC 6891 §6.1.1) is malformed input and gets
-        // FORMERR, never a forwarded lookup.
-        let Ok(req) = Message::from_vec(query) else {
-            // The request's EDNS presence is undecodable here — fall back
-            // to the raw ARCOUNT heuristic the preamble uses.
-            return Ok(Self::build_formerr(id, flags, arcount > 0));
+        let req = match Self::parse_request(query, question_len) {
+            Ok(req) => req,
+            Err(response) => return Ok(response),
         };
-
-        // Defense in depth: the preamble already drops QR=1, so this arm
-        // is unreachable — kept so the private function cannot silently
-        // forward a response packet if it ever gains another caller.
-        if req.metadata.message_type != MessageType::Query {
-            return Err("response packet cannot be forwarded".into());
-        }
-
-        // RFC 6891 §6.1.3: an EDNS version newer than implemented (0) gets
-        // BADVERS — the extended rcode rides in a version-0 response OPT.
-        if req.edns.as_ref().is_some_and(|e| e.version() > 0) {
-            let mut resp = Message::new(id, MessageType::Response, req.metadata.op_code);
-            resp.metadata.recursion_desired = req.metadata.recursion_desired;
-            resp.metadata.checking_disabled = req.metadata.checking_disabled;
-            resp.metadata.recursion_available = true;
-            resp.metadata.response_code = ResponseCode::BADVERS;
-            resp.add_queries(req.queries.iter().cloned());
-            resp.edns = req.edns.as_ref().map(Self::response_edns);
-            return Ok(resp
-                .to_vec()
-                .unwrap_or_else(|_| Self::build_servfail(id, query, flags, question_len)));
+        if let Some(action) = resolver.response_action(domain, qtype) {
+            if let Some(answer) =
+                Self::build_rule_response(&req, flags, domain, qtype, action, resolver)
+            {
+                return Ok(answer.response);
+            }
         }
 
         // The name sent upstream is the wire-faithful `Name` hickory decoded
@@ -580,6 +760,170 @@ impl DnsServer {
         Ok(resp
             .to_vec()
             .unwrap_or_else(|_| Self::build_servfail(id, query, flags, question_len)))
+    }
+
+    /// Decode once before a rule can synthesize a reply. Both address serve
+    /// arms share the generic path's bounds, FORMERR and BADVERS checks.
+    fn parse_request(query: &[u8], question_len: usize) -> Result<Message, Vec<u8>> {
+        let id = u16::from_be_bytes([query[0], query[1]]);
+        let flags = u16::from_be_bytes([query[2], query[3]]);
+        // The declared record counts feed a `Vec::with_capacity` inside
+        // the hickory decode. A datagram cannot physically hold more
+        // resource records than `len / 11` (one-byte root name plus the
+        // 10-byte record header), so an impossible count is malformed
+        // input — FORMERR before the decoder reserves megabytes for it.
+        // The wire outcome is identical either way: hickory fails the
+        // same packet at record-read EOF.
+        let arcount = u16::from_be_bytes([query[10], query[11]]);
+        let declared_records = u16::from_be_bytes([query[6], query[7]]) as usize
+            + u16::from_be_bytes([query[8], query[9]]) as usize
+            + arcount as usize;
+        // `query.len() - 12 - question_len` == remaining record-region bytes.
+        if declared_records * 11 > query.len() - 12 - question_len {
+            return Err(Self::build_formerr(id, flags, arcount > 0));
+        }
+
+        // Parse the inbound query before spending an upstream round-trip:
+        // the question echo, RD/CD request bits and EDNS presence all come
+        // from it. A query hickory rejects where `parse_question` succeeded
+        // (duplicate OPT, OPT outside the additional section, malformed
+        // trailing records — RFC 6891 §6.1.1) is malformed input and gets
+        // FORMERR, never a forwarded lookup.
+        let Ok(req) = Message::from_vec(query) else {
+            // The request's EDNS presence is undecodable here — fall back
+            // to the raw ARCOUNT heuristic the preamble uses.
+            return Err(Self::build_formerr(id, flags, arcount > 0));
+        };
+
+        // Defense in depth: the preamble already drops QR=1, so this arm
+        // is unreachable — kept so the private function cannot silently
+        // forward a response packet if it ever gains another caller.
+        // Replying to a response at all would risk the resolver
+        // ping-pong the preamble's silent drop exists to prevent; the
+        // assert makes a future caller who skipped that gate loud.
+        if req.metadata.message_type != MessageType::Query {
+            debug_assert!(false, "response packet reached parse_request");
+            return Err(Self::build_formerr(id, flags, arcount > 0));
+        }
+
+        // RFC 6891 §6.1.3: an EDNS version newer than implemented (0) gets
+        // BADVERS — the extended rcode rides in a version-0 response OPT.
+        if req.edns.as_ref().is_some_and(|e| e.version() > 0) {
+            let resp = Self::response_message(&req, ResponseCode::BADVERS);
+            return Err(resp
+                .to_vec()
+                .unwrap_or_else(|_| Self::build_servfail(id, query, flags, question_len)));
+        }
+
+        Ok(req)
+    }
+
+    fn response_message(req: &Message, code: ResponseCode) -> Message {
+        let mut response =
+            Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+        response.metadata.recursion_desired = req.metadata.recursion_desired;
+        response.metadata.checking_disabled = req.metadata.checking_disabled;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = code;
+        response.add_queries(req.queries.iter().cloned());
+        response.edns = req.edns.as_ref().map(Self::response_edns);
+        response
+    }
+
+    /// Probe the response rules for an address query. The rule scan is
+    /// cheap — a hosts-trie lookup plus a linear rule scan — so a `forward`
+    /// verdict and no-match leave without touching the wire bytes;
+    /// [`Self::parse_request`]'s full decode only runs when a rule will
+    /// actually synthesize the reply.
+    fn try_response_rule(
+        data: &[u8],
+        question_len: usize,
+        domain: &str,
+        qtype: u16,
+        resolver: &Resolver,
+    ) -> Option<RuleAnswer> {
+        // Keep the ordinary hot path free of full-message decoding.
+        if !resolver.has_response_rules() {
+            return None;
+        }
+        let action = resolver.response_action(domain, qtype)?;
+        if action == ResponseAction::Forward {
+            return None;
+        }
+        let req = match Self::parse_request(data, question_len) {
+            // A matching rule over a malformed packet is still an error
+            // answer, never an upstream forward.
+            Ok(req) => req,
+            Err(response) => {
+                return Some(RuleAnswer {
+                    response,
+                    emitted: None,
+                })
+            }
+        };
+        let flags = u16::from_be_bytes([data[2], data[3]]);
+        Self::build_rule_response(&req, flags, domain, qtype, action, resolver)
+    }
+
+    /// Synthesize the rule's reply — the wire bytes plus, when the answer
+    /// section actually carries an address record, the `(ip, ttl)` it
+    /// emitted (for the `dns.nftset` answer hook; `answer_hook::pending`
+    /// drops fake-IP addresses by design). A family-mismatched `address`
+    /// action answers NODATA and reports nothing. `action` comes from the
+    /// caller's `response_action` scan so a matching query pays one rule
+    /// walk, not two.
+    fn build_rule_response(
+        req: &Message,
+        flags: u16,
+        domain: &str,
+        qtype: u16,
+        action: ResponseAction,
+        resolver: &Resolver,
+    ) -> Option<RuleAnswer> {
+        let mut response = Self::response_message(req, ResponseCode::NoError);
+        let address = match action {
+            ResponseAction::Forward => return None,
+            ResponseAction::FakeIp if !matches!(qtype, 1 | 28) => return None,
+            ResponseAction::FakeIp => resolver.response_fake_ip(domain, qtype).map(|ip| {
+                (
+                    ip,
+                    resolver
+                        .fake_ip_ttl()
+                        .as_secs()
+                        .clamp(1, u64::from(u32::MAX)) as u32,
+                )
+            }),
+            ResponseAction::Address { address, ttl } => Some((address, ttl)),
+            ResponseAction::NoData => None,
+            ResponseAction::Refused => {
+                response.metadata.response_code = ResponseCode::Refused;
+                None
+            }
+        };
+        let mut emitted = None;
+        if let Some((address, ttl)) = address {
+            let rdata = match (address, qtype) {
+                (IpAddr::V4(ip), 1) => Some(RData::A(ip.into())),
+                (IpAddr::V6(ip), 28) => Some(RData::AAAA(ip.into())),
+                _ => None,
+            };
+            if let Some(rdata) = rdata {
+                // `qdcount == 1` + a successful decode guarantees a
+                // question — `.first()` mirrors `handle_generic_forward`
+                // so a hypothetical empty parse degrades to NODATA, not
+                // a panic through the probe path's bare call.
+                if let Some(query) = req.queries.first() {
+                    response.add_answer(Record::from_rdata(query.name.clone(), ttl, rdata));
+                    emitted = Some((address, ttl));
+                }
+            }
+        }
+        Some(RuleAnswer {
+            response: response.to_vec().unwrap_or_else(|_| {
+                Self::build_header_error(req.metadata.id, flags, 2, req.edns.is_some())
+            }),
+            emitted,
+        })
     }
 
     /// Minimal per-hop response OPT synthesized from the client's request
@@ -869,6 +1213,7 @@ impl DnsServer {
 pub struct BoundDnsServer {
     resolver: ResolverSlot,
     socket: Arc<UdpSocket>,
+    tcp: Option<TcpListener>,
     /// Queries dropped because `MAX_IN_FLIGHT` upstream-bound tasks were
     /// already running. Exposed for stats/observability (issue #515).
     dropped: Arc<std::sync::atomic::AtomicU64>,
@@ -887,8 +1232,9 @@ impl BoundDnsServer {
     /// (issue #514).
     pub fn from_socket(socket: UdpSocket, resolver: Arc<Resolver>) -> Self {
         Self {
-            resolver: Arc::new(parking_lot::RwLock::new(resolver)),
+            resolver: new_resolver_slot(resolver),
             socket: Arc::new(socket),
+            tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -899,6 +1245,7 @@ impl BoundDnsServer {
         Self {
             resolver,
             socket: Arc::new(socket),
+            tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -928,6 +1275,15 @@ impl BoundDnsServer {
         self.socket.local_addr()
     }
 
+    /// Weak handle to the UDP listen socket for teardown observation: the
+    /// serve loop is its sole strong owner, so `upgrade` failing proves
+    /// the port was released. An in-flight reply can hold an upgraded ref
+    /// briefly past the serve task's death — a same-address rebind must
+    /// wait this probe out, not just the task's join.
+    pub fn socket_weak(&self) -> Weak<UdpSocket> {
+        Arc::downgrade(&self.socket)
+    }
+
     /// Serve queries until the future is dropped.
     ///
     /// Dispatch model (issue #515): queries the resolver can fully decide
@@ -947,14 +1303,29 @@ impl BoundDnsServer {
     /// upstream (previously worker-held strong clones kept the port bound
     /// for up to the ~5 s query timeout after an abort, so an immediate
     /// stop→start rebind of a fixed port hit EADDRINUSE).
-    pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn run(mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        if let Some(tcp) = self.tcp.take() {
+            let resolver = Arc::clone(&self.resolver);
+            tokio::select! {
+                result = self.run_udp(Arc::clone(&in_flight)) => result,
+                result = run_tcp_listener(tcp, resolver, in_flight) => result,
+            }
+        } else {
+            self.run_udp(in_flight).await
+        }
+    }
+
+    async fn run_udp(
+        self,
+        in_flight: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let BoundDnsServer {
             resolver,
             socket,
             dropped,
+            tcp: _,
         } = self;
-
-        let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
 
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
@@ -983,22 +1354,31 @@ impl BoundDnsServer {
             // guard is scoped to the probe so no lock is held across .await.
             let local = {
                 let resolver_guard = resolver.read();
-                DnsServer::try_answer_local(&buf[..len], &resolver_guard)
+                DnsServer::try_answer_local(&buf[..len], &resolver_guard.resolver)
             };
             match local {
-                LocalAnswer::Answer(response) => {
-                    // `try_send_to`, not `send_to().await`: a transient
-                    // full send buffer must not head-of-line block every
-                    // later query behind one slow reply (UDP semantics —
-                    // the stub resolver retries). Counted like the
-                    // saturation drops below so `dropped_queries` stays a
-                    // truthful "no response was sent" signal.
-                    match socket.try_send_to(&response, src) {
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                    match hook {
+                        // `dns.nftset` ordering: the element must be in
+                        // before this answer reaches the client. The add
+                        // blocks on netlink, so it runs on the blocking
+                        // pool with the send chained after it — unrelated
+                        // answers don't queue behind it.
+                        Some(work) => {
+                            // Weak, like the query tasks: the loop stays
+                            // the sole strong owner so an abort still
+                            // releases the port. A dead socket means no
+                            // listener is left to answer anyway.
+                            let sock = Arc::downgrade(&socket);
+                            let dropped = Arc::clone(&dropped);
+                            tokio::task::spawn_blocking(move || {
+                                work.run();
+                                if let Some(sock) = sock.upgrade() {
+                                    send_local_answer(&sock, &response, src, &dropped);
+                                }
+                            });
                         }
-                        Err(e) => warn!("DNS send error: {e}"),
-                        Ok(_) => {}
+                        None => send_local_answer(&socket, &response, src, &dropped),
                     }
                     continue;
                 }
@@ -1026,16 +1406,20 @@ impl BoundDnsServer {
             let resolver_slot = Arc::clone(&resolver);
             let sock: Weak<UdpSocket> = Arc::downgrade(&socket);
             tokio::spawn(async move {
-                let _permit = permit;
+                let charge = Arc::new(permit);
                 // Snapshot the current resolver generation per query —
                 // a `PUT /configs` DNS reload swaps the slot (issue #514).
                 // The read guard must drop before `.await`: it is !Send.
-                let resolver = Arc::clone(&resolver_slot.read());
+                let resolver = Arc::clone(&resolver_slot.read().resolver);
                 // Panic guard: a panicked task would drop the query, so keep
                 // the panic scoped to this one request and log it loudly.
-                let outcome = AssertUnwindSafe(DnsServer::handle_query(&data, &resolver))
-                    .catch_unwind()
-                    .await;
+                let outcome = AssertUnwindSafe(DnsServer::handle_query_charged(
+                    &data,
+                    &resolver,
+                    Some(charge),
+                ))
+                .catch_unwind()
+                .await;
                 match outcome {
                     Ok(Ok(response)) => {
                         // Upgrade per reply; hold the strong ref only across
@@ -1057,6 +1441,400 @@ impl BoundDnsServer {
                 }
             });
         }
+    }
+}
+
+// This task set owns every accepted stream: dropping the listener future
+// cancels idle clients, partial frames and in-flight queries together.
+async fn run_tcp_listener(
+    listener: TcpListener,
+    resolver: ResolverSlot,
+    budget: Arc<tokio::sync::Semaphore>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut clients = tokio::task::JoinSet::new();
+    let mut backoff = meow_common::ErrorBackoff::new();
+    loop {
+        tokio::select! {
+            completed = clients.join_next(), if !clients.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    warn!("DNS TCP client task failed: {error}");
+                }
+            }
+            accepted = listener.accept(), if clients.len() < MAX_TCP_CONNECTIONS => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        backoff.succeeded();
+                        let resolver = Arc::clone(&resolver);
+                        let budget = Arc::clone(&budget);
+                        clients.spawn(async move {
+                            if let Err(error) = serve_tcp_stream(stream, resolver, budget).await {
+                                debug!("DNS TCP exchange failed: {error}");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        if backoff.failed(&error).await {
+                            error!("DNS TCP accept failed: {error}");
+                        } else {
+                            debug!("DNS TCP accept failed: {error}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serve length-prefixed DNS queries on a caller-owned byte stream (for
+/// example a userspace TUN TCP connection). The caller bounds concurrent
+/// connections and cancels this future when its connection/session ends.
+///
+/// Each exchange has a 30-second deadline and at most one 65535-byte query.
+/// Share `budget` across streams to bound upstream queries; locally answerable
+/// queries bypass it. Resolver reloads take effect between complete queries.
+/// Dropping this future drops the stream and pending asynchronous query work;
+/// an already-running blocking response hook retains its own permit until done.
+pub async fn serve_tcp_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    resolver: ResolverSlot,
+    budget: Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<()> {
+    loop {
+        let exchange = async {
+            // Distinguish orderly EOF between queries from truncated frames.
+            let Some(query) = read_dns_frame(&mut stream, usize::from(u16::MAX)).await? else {
+                // Queue FIN after the response; dropping lwIP without shutdown
+                // aborts unsent and unacknowledged data. This shares the deadline.
+                stream.shutdown().await?;
+                return Ok(false);
+            };
+            let current = Arc::clone(&resolver.read().resolver);
+            let Some(response) = answer_wire(&query, &current, &budget).await? else {
+                return Ok(false);
+            };
+            write_dns_frame(&mut stream, &response).await?;
+            Ok(true)
+        };
+        match tokio::time::timeout(TCP_EXCHANGE_TIMEOUT, exchange).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS TCP exchange",
+                ))
+            }
+        }
+    }
+}
+
+/// The request-size ceiling a `type: dns` outbound enforces per frame
+/// (issue #974): 16 KiB — well above the 512-byte classic UDP message and
+/// every EDNS payload, while a larger frame cannot be a legitimate stub
+/// query. The standalone listener keeps the wire-imposed 65535 bound.
+const OUTBOUND_TCP_FRAME_MAX: usize = 16 * 1024;
+
+/// What a `type: dns` leaf's per-query resolver snapshot resolves to
+/// (issue #974).
+enum OutboundView {
+    /// Serve through the current generation's resolver.
+    Resolver(Arc<Resolver>),
+    /// No slot installed yet, or the published generation's `dns:` section
+    /// is disabled — answer SERVFAIL, never an OS/public fallback.
+    Disabled,
+}
+
+/// Snapshot the [`DnsOutboundCell`]'s view for one query. Both locks are
+/// released before the returned `Arc` is awaited on: the cell guard drops
+/// once the slot is cloned, and the slot guard ends with the read.
+fn outbound_resolver_view(cell: &DnsOutboundCell) -> OutboundView {
+    let slot = cell.read().clone();
+    slot.and_then(|slot| {
+        let gen = slot.read();
+        gen.enabled
+            .then(|| OutboundView::Resolver(Arc::clone(&gen.resolver)))
+    })
+    .unwrap_or(OutboundView::Disabled)
+}
+
+/// Serve DNS-over-TCP on a `type: dns` outbound's caller-owned in-process
+/// stream (issue #974). Same wire contract as [`serve_tcp_stream`] —
+/// 2-byte big-endian length prefix, exactly one message per frame,
+/// requests and replies both framed — with the outbound's own limits:
+///
+/// - frames cap at 16 KiB (`OUTBOUND_TCP_FRAME_MAX`); a short prefix,
+///   short body, undecodable message or oversize frame closes the stream
+///   without a fabricated answer;
+/// - no per-exchange deadline — the caller (the tunnel) owns connection
+///   lifetime;
+/// - the resolver comes from the shared [`DnsOutboundCell`], so a config
+///   reload reaches live conns; a disabled or unbound generation answers
+///   SERVFAIL rather than any upstream fallback.
+///
+/// `budget` is shared across every conn the adapter hands out, bounding
+/// in-flight upstream queries without per-query task spawning.
+pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    cell: DnsOutboundCell,
+    budget: Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<()> {
+    loop {
+        let Some(query) = read_dns_frame(&mut stream, OUTBOUND_TCP_FRAME_MAX).await? else {
+            // Orderly EOF between frames: shut down the in-process half so
+            // the client side sees FIN instead of a dropped writer.
+            stream.shutdown().await?;
+            return Ok(());
+        };
+        // Full-wire validation BEFORE any answer path: the local fast path
+        // only parses the question section, so a frame whose header claims
+        // records that are absent (e.g. ARCOUNT=1 with no additional) would
+        // otherwise earn a NOERROR/SERVFAIL reply to a malformed message.
+        // An undecodable message is a protocol event like a short body —
+        // close the stream without fabricating an answer (issue #974).
+        if Message::from_vec(&query).is_err() {
+            stream.shutdown().await?;
+            return Ok(());
+        }
+        let response = match outbound_resolver_view(&cell) {
+            OutboundView::Resolver(current) => {
+                match answer_wire(&query, &current, &budget).await? {
+                    Some(response) => response,
+                    None => return Ok(()),
+                }
+            }
+            OutboundView::Disabled => match disabled_answer(&query) {
+                Some(response) => response,
+                None => return Ok(()),
+            },
+        };
+        write_dns_frame(&mut stream, &response).await?;
+    }
+}
+
+/// Read one length-prefixed DNS frame from `stream`. `Ok(None)` is an
+/// orderly EOF before the first prefix byte — the caller closes cleanly;
+/// anything shorter than a header or longer than `max_len` is a protocol
+/// error that ends the stream without an answer.
+async fn read_dns_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_len: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut prefix = [0; 2];
+    if stream.read(&mut prefix[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut prefix[1..]).await?;
+    let length = usize::from(u16::from_be_bytes(prefix));
+    if length < 12 || length > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DNS TCP query length",
+        ));
+    }
+    let mut query = vec![0; length];
+    stream.read_exact(&mut query).await?;
+    Ok(Some(query))
+}
+
+/// Write `response` as one length-prefixed DNS frame.
+async fn write_dns_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    response: &[u8],
+) -> std::io::Result<()> {
+    let length = u16::try_from(response.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "DNS TCP response length")
+    })?;
+    // One contiguous write avoids a tiny prefix segment waiting on
+    // delayed ACKs before Nagle allows the response body through.
+    let mut framed = Vec::with_capacity(response.len() + 2);
+    framed.extend_from_slice(&length.to_be_bytes());
+    framed.extend_from_slice(response);
+    stream.write_all(&framed).await?;
+    stream.flush().await
+}
+
+/// Resolve one already-framed DNS query against `resolver`: the local
+/// fast path first (hosts, fake-IP, fresh cache — uncharged, hook work
+/// included), then the bounded upstream pipeline. `Ok(None)` means no
+/// answer is owed — non-query traffic is a protocol event the caller
+/// ends the exchange on, exactly like the listener.
+async fn answer_wire(
+    query: &[u8],
+    resolver: &Resolver,
+    budget: &Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    match DnsServer::try_answer_local(query, resolver) {
+        LocalAnswer::Answer(LocalResponse { response, hook }) => {
+            if let Some(work) = hook {
+                // Mirror the UDP path: locally answerable queries bypass
+                // the upstream budget entirely — a saturated in-flight
+                // pool must not delay an answer that needs no upstream,
+                // so the hook runs uncharged.
+                tokio::task::spawn_blocking(move || work.run())
+                    .await
+                    .map_err(std::io::Error::other)?;
+            }
+            Ok(Some(response))
+        }
+        LocalAnswer::Drop => Ok(None),
+        LocalAnswer::Upstream => {
+            let charge = Arc::new(
+                Arc::clone(budget)
+                    .acquire_owned()
+                    .await
+                    .map_err(std::io::Error::other)?,
+            );
+            DnsServer::handle_query_charged(query, resolver, Some(charge))
+                .await
+                .map(Some)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "DNS TCP query"))
+        }
+    }
+}
+
+/// A SERVFAIL answer for a `type: dns` leaf whose resolver view is
+/// disabled or unbound (issue #974): the kernel answers failure in-band
+/// and never falls back to an OS/public resolver. Mirrors the error
+/// taxonomy `handle_query` produces for header-level defects — a
+/// response packet (QR=1) or truncated frame earns silence, a
+/// non-QUERY opcode NOTIMP, multi-question FORMERR — so `None` means
+/// "no answer owed", the same verdict the serve loop gives a drop.
+fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([data[0], data[1]]);
+    let flags = u16::from_be_bytes([data[2], data[3]]);
+    let qdcount = u16::from_be_bytes([data[4], data[5]]);
+    let arcount = u16::from_be_bytes([data[10], data[11]]);
+    if flags & 0x8000 != 0 {
+        return None;
+    }
+    if flags & 0x7800 != 0 {
+        return Some(DnsServer::build_notimp(id, flags, arcount > 0));
+    }
+    if qdcount == 0 {
+        return None;
+    }
+    if qdcount != 1 {
+        return Some(DnsServer::build_formerr(id, flags, arcount > 0));
+    }
+    let (_, _, question_len) = DnsServer::parse_question(&data[12..]).ok()?;
+    Some(DnsServer::build_servfail(id, data, flags, question_len))
+}
+
+/// Reply ceiling a `type: dns` leaf honours per datagram (issue #974):
+/// RFC 6891's advertised-payload cap. A query without OPT gets the
+/// classic 512-byte bound, exactly like a real UDP resolver.
+const MAX_OUTBOUND_UDP_REPLY: usize = 2048;
+
+/// Answer one raw DNS datagram for a `type: dns` leaf (issue #974) — the
+/// UDP counterpart of [`serve_dns_outbound_stream`]'s exchange. The
+/// reply is fit to the client's EDNS-advertised payload (512 without
+/// OPT, capped at `MAX_OUTBOUND_UDP_REPLY`) by dropping whole records
+/// back-to-front and setting TC — what a stub resolver expects a real
+/// UDP server to do. `None` is a silent drop (undecodable wire,
+/// saturated budget), matching `handle_query`'s error verdicts and the
+/// listener's UDP semantics: the client retries.
+///
+/// `budget` is *try*-acquired — a saturated pool drops rather than
+/// queues a datagram. Resolver state comes from the shared
+/// [`DnsOutboundCell`] per datagram, so a config reload's new generation
+/// reaches live conns and a disabled generation answers SERVFAIL.
+pub async fn answer_outbound_datagram(
+    wire: &[u8],
+    cell: &DnsOutboundCell,
+    budget: &Arc<tokio::sync::Semaphore>,
+) -> Option<Vec<u8>> {
+    // Full-wire validation BEFORE any answer path: `try_answer_local`
+    // only parses the question section, so a datagram whose header claims
+    // records that are absent (e.g. ARCOUNT=1 with no additional) would
+    // otherwise earn a NOERROR/SERVFAIL reply to a malformed message.
+    // Undecodable wire is a silent drop — UDP semantics, the client
+    // retries (issue #974).
+    let Ok(query) = Message::from_vec(wire) else {
+        return None;
+    };
+    let response = match outbound_resolver_view(cell) {
+        OutboundView::Disabled => disabled_answer(wire)?,
+        OutboundView::Resolver(resolver) => match DnsServer::try_answer_local(wire, &resolver) {
+            LocalAnswer::Answer(LocalResponse { response, hook }) => {
+                if let Some(work) = hook {
+                    // Same ordering the listener keeps: a deferred hook
+                    // (nftset adds, fake-IP bookkeeping) runs on the
+                    // blocking pool and completes before the reply goes
+                    // out — locally answerable queries never draw a
+                    // permit.
+                    tokio::task::spawn_blocking(move || work.run()).await.ok()?;
+                }
+                response
+            }
+            LocalAnswer::Drop => return None,
+            LocalAnswer::Upstream => {
+                let charge = Arc::new(Arc::clone(budget).try_acquire_owned().ok()?);
+                DnsServer::handle_query_charged(wire, &resolver, Some(charge))
+                    .await
+                    .ok()?
+            }
+        },
+    };
+    Some(fit_udp_response(&query, &response))
+}
+
+/// Bound `response` to the payload the query's OPT record advertised
+/// (no OPT → the classic 512 floor), at most `MAX_OUTBOUND_UDP_REPLY`.
+/// Oversize answers drop whole additional, then authority, then answer
+/// records and set TC — the truncation a stub retries over TCP on. A
+/// response that cannot be re-decoded passes through unfit rather than
+/// being silently mauled.
+fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
+    // `Message::max_payload` reads the OPT's advertised size, defaulting
+    // to (and flooring at) the classic 512 without one.
+    let bound = usize::from(query.max_payload()).min(MAX_OUTBOUND_UDP_REPLY);
+    if response.len() <= bound {
+        return response.to_vec();
+    }
+    let Ok(mut msg) = Message::from_vec(response) else {
+        return response.to_vec();
+    };
+    loop {
+        let removed = msg
+            .additionals
+            .pop()
+            .or_else(|| msg.authorities.pop())
+            .or_else(|| msg.answers.pop());
+        if removed.is_none() {
+            break;
+        }
+        msg.metadata.truncation = true;
+        match msg.to_vec() {
+            Ok(bytes) if bytes.len() <= bound => return bytes,
+            Ok(_) => {}
+            Err(_) => return response.to_vec(),
+        }
+    }
+    msg.to_vec().unwrap_or_else(|_| response.to_vec())
+}
+
+/// `try_send_to`, not `send_to().await`: a transient full send buffer
+/// must not head-of-line block every later query behind one slow reply
+/// (UDP semantics — the stub resolver retries). The drop is counted like
+/// the saturation drops so `dropped_queries` stays a truthful
+/// "no response was sent" signal. Called from the serve loop or from a
+/// `spawn_blocking` worker carrying a deferred answer hook.
+fn send_local_answer(
+    socket: &UdpSocket,
+    response: &[u8],
+    src: SocketAddr,
+    dropped: &std::sync::atomic::AtomicU64,
+) {
+    match socket.try_send_to(response, src) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(e) => warn!("DNS send error: {e}"),
+        Ok(_) => {}
     }
 }
 
@@ -1506,6 +2284,544 @@ mod tests {
             "low flag byte = RA=1, rcode=0 (NoError) — not NXDOMAIN"
         );
         assert_eq!(&resp[6..8], &[0x00, 0x00], "ANCOUNT must be zero");
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_bind_claims_same_port_as_udp() {
+        let server = DnsServer::new(Arc::new(empty_resolver()), "127.0.0.1:0".parse().unwrap());
+        let bound = server.bind().await.unwrap();
+        let addr = bound.local_addr().unwrap();
+        let competing = tokio::net::TcpListener::bind(addr).await;
+        assert!(
+            competing.is_err(),
+            "DNS bind must reserve TCP as well as UDP"
+        );
+        drop(bound);
+        assert!(tokio::net::TcpListener::bind(addr).await.is_ok());
+        assert!(UdpSocket::bind(addr).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_bind_failure_rolls_back_udp() {
+        // The port must be provably bindable over both protocols before the
+        // TCP listener takes it. Windows reserves excluded port ranges per
+        // protocol (Hyper-V/WINNAT) — either protocol's allocator can walk
+        // into the other's exclusion band. Alternate which side picks the
+        // :0 port (matching DnsServer::bind()'s mechanism) so both allocators
+        // sample independent counter positions. The kept socket is always a
+        // TcpListener: DnsServer::bind() attempt 0 is UDP-first and tries to
+        // TCP-bind the configured address; an occupied TCP port therefore
+        // trips the rollback path regardless of which arm found the port.
+        let mut occupied = None;
+        let mut addr = None;
+        'probe: for attempt in 0..16u32 {
+            if attempt % 2 == 0 {
+                // Even: TCP picks, UDP verifies. Keep the TCP listener as the
+                // blocker — DnsServer::bind() attempt 0 (UDP-first) will try
+                // to TCP-bind this port and fail, exercising the rollback path.
+                let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let candidate = probe.local_addr().unwrap();
+                if UdpSocket::bind(candidate).await.is_ok() {
+                    occupied = Some(probe);
+                    addr = Some(candidate);
+                    break 'probe;
+                }
+            } else {
+                // Odd: UDP picks, TCP verifies. Keep the TCP verify listener
+                // (not the UDP pick socket) — same blocker invariant applies.
+                // Cross-protocol independence means dropping the UDP socket
+                // does not affect the TCP listener that holds the port.
+                let probe_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let candidate = probe_udp.local_addr().unwrap();
+                if let Ok(probe_tcp) = tokio::net::TcpListener::bind(candidate).await {
+                    drop(probe_udp);
+                    occupied = Some(probe_tcp);
+                    addr = Some(candidate);
+                    break 'probe;
+                }
+            }
+        }
+        let addr = addr.expect("no port bindable over UDP and TCP after 16 alternating attempts");
+        let _occupied = occupied.unwrap();
+        let server = DnsServer::new(Arc::new(empty_resolver()), addr);
+        let result = server.bind().await;
+        assert!(
+            result.is_err(),
+            "occupied TCP port must fail the whole DNS bind"
+        );
+        // Windows defers closesocket of a reactor-registered socket to a
+        // later poll drain — the rollback drop is issued but the port may not
+        // be free until the runtime ticks, and under CI load that drain can
+        // be starved for well over a second. Yield to pump the reactor, then
+        // retry within a generous bound; a genuine leak never frees at all,
+        // and any other error kind surfaces in the failure message.
+        let mut freed = false;
+        let mut last_err = None;
+        for _ in 0..300 {
+            match UdpSocket::bind(addr).await {
+                Ok(_) => {
+                    freed = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            freed,
+            "failed bind leaked UDP port; last bind error: {last_err:?}"
+        );
+    }
+
+    async fn tcp_frame(stream: &mut TcpStream, query: &[u8]) {
+        stream.write_u16(query.len() as u16).await.unwrap();
+        stream.write_all(query).await.unwrap();
+    }
+
+    async fn tcp_reply(stream: &mut TcpStream) -> Message {
+        let length = stream.read_u16().await.unwrap() as usize;
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.unwrap();
+        Message::from_vec(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_pipeline_reload_and_abort() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let mut bytes = [0; 512];
+            for _ in 0..2 {
+                let (len, source) = upstream.recv_from(&mut bytes).await.unwrap();
+                let request = Message::from_vec(&bytes[..len]).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.response_code = ResponseCode::Refused;
+                upstream
+                    .send_to(&response.to_bytes().unwrap(), source)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Arc::new(crate::resolver::Resolver::new(
+            vec![upstream_addr],
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let bound = DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap())
+            .bind()
+            .await
+            .unwrap();
+        let addr = bound.local_addr().unwrap();
+        let slot = bound.resolver_slot();
+        let task = tokio::spawn(bound.run());
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        tcp_frame(&mut stream, &sample_query(10, 16)).await;
+        tcp_frame(&mut stream, &sample_query(11, 16)).await;
+        for id in [10, 11] {
+            let reply = tcp_reply(&mut stream).await;
+            assert_eq!(reply.metadata.id, id);
+            assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+        }
+        peer.await.unwrap();
+        *slot.write() = ResolverGen {
+            resolver: Arc::new(resolver_with_upstream_rcode(ResponseCode::NXDomain).await),
+            enabled: true,
+        };
+        tcp_frame(&mut stream, &sample_query(12, 16)).await;
+        assert_eq!(
+            tcp_reply(&mut stream).await.metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        // Leave a partial prefix parked when the owner goes away.
+        stream.write_all(&[0]).await.unwrap();
+        task.abort();
+        let _ = task.await;
+        let mut byte = [0];
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(
+            matches!(ended, Ok(0) | Err(_)),
+            "client survived listener cancellation"
+        );
+        assert!(TcpListener::bind(addr).await.is_ok());
+        assert!(UdpSocket::bind(addr).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_shared_budget_blocks_upstream_but_not_local_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let resolver = Arc::new(resolver_with_upstream_rcode(ResponseCode::Refused).await);
+        let slot = new_resolver_slot(resolver);
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = budget.acquire().await.unwrap();
+        let task = tokio::spawn(serve_tcp_stream(
+            stream,
+            Arc::clone(&slot),
+            Arc::clone(&budget),
+        ));
+        tcp_frame(&mut client, &sample_query(30, 16)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), tcp_reply(&mut client))
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert_eq!(
+            tcp_reply(&mut client).await.metadata.response_code,
+            ResponseCode::Refused
+        );
+        let held = budget.acquire().await.unwrap();
+        // IPv6-disabled answers are local even when all upstream slots are busy.
+        *slot.write() = ResolverGen {
+            resolver: Arc::new(crate::resolver::Resolver::new(
+                Vec::new(),
+                Vec::new(),
+                DnsMode::Normal,
+                meow_trie::DomainTrie::new(),
+                false,
+                false,
+            )),
+            enabled: true,
+        };
+        tcp_frame(&mut client, &sample_query(31, 28)).await;
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tcp_reply(&mut client)).await;
+        drop(held);
+        task.abort();
+        let _ = task.await;
+        assert!(reply.is_ok(), "local answer consumed upstream budget");
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_stream_frames_queries_and_reloads_resolver() {
+        let make = |ip| {
+            let mut hosts = meow_trie::DomainTrie::new();
+            hosts.insert(
+                "example.com",
+                crate::resolver::HostEntry::Addresses(vec![ip]),
+            );
+            Arc::new(crate::resolver::Resolver::new(
+                Vec::new(),
+                Vec::new(),
+                DnsMode::Normal,
+                hosts,
+                true,
+                true,
+            ))
+        };
+        let slot = new_resolver_slot(make("10.0.0.1".parse().unwrap()));
+        let (mut client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_tcp_stream(
+            server,
+            Arc::clone(&slot),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        for octet in [1, 2] {
+            *slot.write() = ResolverGen {
+                resolver: make(format!("10.0.0.{octet}").parse().unwrap()),
+                enabled: true,
+            };
+            let query = sample_query(octet as u16, 1);
+            client.write_u16(query.len() as u16).await.unwrap();
+            // Split input framing like a TCP fallback after a truncated UDP answer.
+            client.write_all(&query[..5]).await.unwrap();
+            client.write_all(&query[5..]).await.unwrap();
+            let n = client.read_u16().await.unwrap();
+            let mut response = vec![0; n as usize];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response[..2], &(octet as u16).to_be_bytes());
+            assert_eq!(&response[response.len() - 4..], &[10, 0, 0, octet]);
+            assert_eq!(response[2] & 2, 0, "TCP answer not truncated");
+        }
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_clean_eof_shuts_down_after_response() {
+        // A queued writer like lwIP needs ordered shutdown; flush alone is not
+        // delivery. Record the ordering without requiring a privileged TUN.
+        struct Queued {
+            input: std::io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+            shut: bool,
+        }
+        impl AsyncRead for Queued {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.input).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for Queued {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                assert!(!self.shut);
+                self.written.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                assert!(self.written.len() > 2);
+                self.shut = true;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut query = sample_query(42, 1);
+        query[2] |= 0x08; // unsupported opcode is answered locally (NOTIMP)
+        let mut frame = (query.len() as u16).to_be_bytes().to_vec();
+        frame.extend(query);
+        let mut stream = Queued {
+            input: std::io::Cursor::new(frame),
+            written: Vec::new(),
+            shut: false,
+        };
+        serve_tcp_stream(
+            &mut stream,
+            new_resolver_slot(Arc::new(empty_resolver())),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stream.shut,
+            "clean EOF must shut down queued output before drop"
+        );
+        assert_eq!(
+            usize::from(u16::from_be_bytes([stream.written[0], stream.written[1]])),
+            stream.written.len() - 2
+        );
+        assert_eq!(&stream.written[2..4], &42u16.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_buffered_stream_flushes_before_next_query() {
+        let make = |ip| {
+            let mut hosts = meow_trie::DomainTrie::new();
+            hosts.insert(
+                "example.com",
+                crate::resolver::HostEntry::Addresses(vec![ip]),
+            );
+            Arc::new(crate::resolver::Resolver::new(
+                Vec::new(),
+                Vec::new(),
+                DnsMode::Normal,
+                hosts,
+                true,
+                true,
+            ))
+        };
+        let slot = new_resolver_slot(make("10.0.0.1".parse().unwrap()));
+        let (mut client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_tcp_stream(
+            tokio::io::BufStream::new(server),
+            Arc::clone(&slot),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        ));
+        for octet in [1, 2] {
+            *slot.write() = ResolverGen {
+                resolver: make(format!("10.0.0.{octet}").parse().unwrap()),
+                enabled: true,
+            };
+            let query = sample_query(octet as u16, 1);
+            client.write_u16(query.len() as u16).await.unwrap();
+            // Split input framing like a TCP fallback after a truncated UDP answer.
+            client.write_all(&query[..5]).await.unwrap();
+            client.write_all(&query[5..]).await.unwrap();
+            let n = tokio::time::timeout(std::time::Duration::from_millis(100), client.read_u16())
+                .await
+                .expect("buffered response must be flushed")
+                .unwrap();
+            let mut response = vec![0; n as usize];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response[..2], &(octet as u16).to_be_bytes());
+            assert_eq!(&response[response.len() - 4..], &[10, 0, 0, octet]);
+            assert_eq!(response[2] & 2, 0, "TCP answer not truncated");
+        }
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_partial_frame_times_out_and_releases_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client.write_all(&[0]).await.unwrap();
+        tokio::time::pause();
+        let result = serve_tcp_stream(
+            stream,
+            new_resolver_slot(Arc::new(empty_resolver())),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_truncated_frame_is_not_clean_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        client.write_all(&[0, 12, 1]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let result = serve_tcp_stream(
+            stream,
+            new_resolver_slot(Arc::new(empty_resolver())),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_tcp_connection_cap_keeps_udp_responsive_and_releases_slots() {
+        let resolver = Arc::new(crate::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            false,
+        ));
+        let bound = DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap())
+            .bind()
+            .await
+            .unwrap();
+        let addr = bound.local_addr().unwrap();
+        let task = tokio::spawn(bound.run());
+        let mut clients = Vec::new();
+        for id in 0..MAX_TCP_CONNECTIONS {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            tcp_frame(&mut client, &sample_query(id as u16, 28)).await;
+            assert_eq!(tcp_reply(&mut client).await.metadata.id, id as u16);
+            clients.push(client);
+        }
+        let mut waiting = TcpStream::connect(addr).await.unwrap();
+        tcp_frame(&mut waiting, &sample_query(100, 28)).await;
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            tcp_reply(&mut waiting)
+        )
+        .await
+        .is_err());
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&sample_query(101, 28), addr).await.unwrap();
+        let mut bytes = [0; 512];
+        let (len, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), udp.recv_from(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(Message::from_vec(&bytes[..len]).unwrap().metadata.id, 101);
+        drop(clients.pop());
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tcp_reply(&mut waiting))
+                .await
+                .unwrap();
+        assert_eq!(reply.metadata.id, 100);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn ordered_refusal_visits_each_candidate_once_per_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let visits = Arc::new(AtomicUsize::new(0));
+        let mut resolver = empty_resolver();
+        resolver
+            .set_response_rules(
+                (0..32)
+                    .map(|index| {
+                        let visits = Arc::clone(&visits);
+                        crate::response_policy::ResponseRule {
+                            matcher: Arc::new(move |_| {
+                                visits.fetch_add(1, Ordering::Relaxed);
+                                index == 31
+                            }),
+                            query_types: vec![],
+                            action: crate::response_policy::ResponseAction::Refused,
+                        }
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let query = sample_query(7, 1);
+        let LocalAnswer::Answer(inline) = DnsServer::try_answer_local(&query, &resolver) else {
+            panic!("expected local refusal");
+        };
+        assert_eq!(visits.swap(0, Ordering::Relaxed), 32);
+        let asynchronous = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        assert_eq!(visits.load(Ordering::Relaxed), 32);
+        assert_eq!(inline.response, asynchronous);
+        assert_eq!(inline.response[3] & 15, 5);
+    }
+
+    #[tokio::test]
+    async fn generic_policy_checks_edns_before_refusing_a_query() {
+        let mut resolver = empty_resolver();
+        resolver
+            .set_response_rules(vec![crate::response_policy::ResponseRule {
+                matcher: Arc::new(|_| true),
+                query_types: vec![65],
+                action: crate::response_policy::ResponseAction::Refused,
+            }])
+            .unwrap();
+        let query = sample_edns_query(17, RecordType::HTTPS, false);
+        let mut newer = Message::from_vec(&query).unwrap();
+        newer.edns.as_mut().unwrap().set_version(1);
+        let mut truncated = query.clone();
+        truncated.truncate(truncated.len() - 1);
+        for (packet, expected) in [
+            (newer.to_vec().unwrap(), 16_u16),
+            (truncated, 1),
+            (query, 5),
+        ] {
+            // A matching rule makes even a generic-qtype packet locally
+            // answerable (issue #974): `try_response_rule` runs
+            // `parse_request` before the refusal, so FORMERR/BADVERS still
+            // win — without spending an upstream permit.
+            let LocalAnswer::Answer(inline) = DnsServer::try_answer_local(&packet, &resolver)
+            else {
+                panic!("a rule-matched generic query must answer locally");
+            };
+            let reply = DnsServer::handle_query(&packet, &resolver).await.unwrap();
+            assert_eq!(inline.response, reply);
+            let msg = Message::from_vec(&reply).unwrap();
+            assert_eq!(u16::from(msg.metadata.response_code), expected);
+        }
     }
 
     fn empty_resolver() -> crate::resolver::Resolver {
@@ -2579,6 +3895,155 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn response_rule_fake_ip_strips_hints_even_when_filter_bypasses_name() {
+        use crate::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
+        use crate::response_policy::ResponseRule;
+        use hickory_proto::rr::rdata::svcb::SvcParamKey;
+        for block_a in [false, true] {
+            let upstream = spawn_dns_responder(|response| {
+                response.add_answer(https_record_with_hints());
+            })
+            .await;
+            let mut resolver = Resolver::new(
+                vec![upstream],
+                vec![],
+                DnsMode::FakeIp,
+                meow_trie::DomainTrie::new(),
+                true,
+                true,
+            );
+            resolver.set_fakeip_v4(Arc::new(
+                Pool::new(
+                    "198.18.0.0/16".parse().unwrap(),
+                    Arc::new(MemoryStore::new(32)),
+                )
+                .unwrap(),
+            ));
+            resolver.set_fakeip_skipper(Skipper::new(
+                &["example.com".to_string()],
+                SkipperMode::BlackList,
+            ));
+            let mut rules = vec![ResponseRule {
+                matcher: Arc::new(|name| name == "example.com"),
+                query_types: vec![],
+                action: ResponseAction::FakeIp,
+            }];
+            if block_a {
+                rules.insert(
+                    0,
+                    ResponseRule {
+                        matcher: Arc::new(|name| name == "example.com"),
+                        query_types: vec![1],
+                        action: ResponseAction::NoData,
+                    },
+                );
+            }
+            resolver.set_response_rules(rules).unwrap();
+            let wire = DnsServer::handle_query(&sample_query(42, 65), &resolver)
+                .await
+                .unwrap();
+            let response = Message::from_vec(&wire).unwrap();
+            let RData::HTTPS(record) = &response.answers[0].data else {
+                panic!("HTTPS required");
+            };
+            let keys: Vec<_> = record.0.svc_params.iter().map(|(key, _)| *key).collect();
+            assert!(keys.contains(&SvcParamKey::Alpn));
+            assert!(!keys.contains(&SvcParamKey::Ipv4Hint));
+            assert!(!keys.contains(&SvcParamKey::Ipv6Hint));
+        }
+    }
+
+    #[tokio::test]
+    async fn response_rule_implicit_fake_ip_suppression_strips_hints() {
+        use crate::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
+        use crate::response_policy::ResponseRule;
+        use hickory_proto::rr::rdata::svcb::SvcParamKey;
+        for forward_aaaa in [false, true] {
+            for bypass in [false, true] {
+                let upstream = spawn_dns_responder(|response| {
+                    response.add_answer(https_record_with_hints());
+                    response.add_authority(https_record_with_hints());
+                    response.add_additional(https_record_with_hints());
+                })
+                .await;
+                let mut resolver = Resolver::new(
+                    vec![upstream],
+                    vec![],
+                    DnsMode::FakeIp,
+                    meow_trie::DomainTrie::new(),
+                    true,
+                    true,
+                );
+                resolver.set_fakeip_v4(Arc::new(
+                    Pool::new(
+                        "198.18.0.0/16".parse().unwrap(),
+                        Arc::new(MemoryStore::new(32)),
+                    )
+                    .unwrap(),
+                ));
+                if bypass {
+                    resolver.set_fakeip_skipper(Skipper::new(
+                        &["example.com".to_string()],
+                        SkipperMode::BlackList,
+                    ));
+                }
+                let mut rules = vec![ResponseRule {
+                    matcher: Arc::new(|name| name == "example.com"),
+                    query_types: vec![1],
+                    action: ResponseAction::NoData,
+                }];
+                if forward_aaaa {
+                    rules.push(ResponseRule {
+                        matcher: Arc::new(|name| name == "example.com"),
+                        query_types: vec![28],
+                        action: ResponseAction::Forward,
+                    });
+                }
+                resolver.set_response_rules(rules).unwrap();
+                if !bypass {
+                    for qtype in [1, 28] {
+                        let wire = DnsServer::handle_query(&sample_query(42, qtype), &resolver)
+                            .await
+                            .unwrap();
+                        let response = Message::from_vec(&wire).unwrap();
+                        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                        assert!(
+                            response.answers.is_empty(),
+                            "both address families are suppressed"
+                        );
+                    }
+                }
+                let wire = DnsServer::handle_query(&sample_query(42, 65), &resolver)
+                    .await
+                    .unwrap();
+                let response = Message::from_vec(&wire).unwrap();
+                for rec in response
+                    .answers
+                    .iter()
+                    .chain(&response.authorities)
+                    .chain(&response.additionals)
+                {
+                    let RData::HTTPS(record) = &rec.data else {
+                        panic!("HTTPS required")
+                    };
+                    let keys: Vec<_> = record.0.svc_params.iter().map(|(key, _)| *key).collect();
+                    assert!(keys.contains(&SvcParamKey::Alpn));
+                    assert_eq!(
+                        keys.contains(&SvcParamKey::Ipv4Hint),
+                        bypass,
+                        "forward={forward_aaaa}, bypass={bypass}"
+                    );
+                    assert_eq!(
+                        keys.contains(&SvcParamKey::Ipv6Hint),
+                        bypass,
+                        "forward={forward_aaaa}, bypass={bypass}"
+                    );
+                }
+            }
+        }
+    }
+
     /// With `ipv6` disabled, only `ipv6hint` is stripped — `ipv4hint`
     /// stays usable (ADR-0013), and only in the sections that need it.
     #[tokio::test]
@@ -2748,7 +4213,7 @@ mod tests {
     /// decided.
     fn answered(outcome: super::LocalAnswer) -> Vec<u8> {
         match outcome {
-            super::LocalAnswer::Answer(bytes) => bytes,
+            super::LocalAnswer::Answer(local) => local.response,
             other => panic!("expected a local answer, got {other:?}"),
         }
     }
@@ -3171,4 +4636,581 @@ mod tests {
         );
         serve.abort();
     }
+
+    /// A response-rule verdict on a GENERIC qtype is locally decidable:
+    /// a TXT query matching a REFUSED rule must answer without an
+    /// upstream permit, even with the in-flight pool fully parked — the
+    /// rule check precedes the A/AAAA escalation gate (issue #974
+    /// review).
+    #[tokio::test]
+    async fn response_rule_answers_under_saturated_upstream_cap() {
+        let upstream = spawn_blackhole_upstream().await;
+        let mut resolver = crate::resolver::Resolver::new(
+            vec![upstream],
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        );
+        resolver
+            .set_response_rules(vec![crate::response_policy::ResponseRule {
+                matcher: Arc::new(|_| true),
+                query_types: vec![16],
+                action: crate::response_policy::ResponseAction::Refused,
+            }])
+            .unwrap();
+        let resolver = Arc::new(resolver);
+        let server = DnsServer::new(resolver, "127.0.0.1:0".parse().unwrap());
+        let bound = server.bind().await.unwrap();
+        let dropped = Arc::clone(&bound.dropped);
+        let addr = bound.local_addr().unwrap();
+        let serve = tokio::spawn(bound.run());
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Park every permit on the blackhole upstream.
+        for i in 0..MAX_IN_FLIGHT as u16 {
+            client.send_to(&sample_query(i, 1), addr).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // The TXT REFUSED verdict answers inline despite zero permits.
+        client
+            .send_to(&sample_query(0xfe16, 16), addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let (_, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("a response-rule verdict must not wait for a permit")
+        .unwrap();
+        assert_eq!(&buf[0..2], &[0xfe, 0x16]);
+        assert_eq!(buf[3] & 15, 5, "REFUSED");
+        assert_eq!(
+            dropped.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nothing should have been dropped"
+        );
+        serve.abort();
+    }
+
+    /// The outbound lane's own gate: with ZERO free permits a TXT query
+    /// matching a REFUSED response rule still answers on both the
+    /// datagram exchange and the stream's `answer_wire` — escalation
+    /// would hang on the semaphore instead (issue #974 review).
+    #[tokio::test]
+    async fn outbound_response_rule_bypasses_a_zero_permit_budget() {
+        let mut resolver = crate::resolver::Resolver::new(
+            vec!["127.0.0.1:9".parse().unwrap()],
+            Vec::new(),
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        );
+        resolver
+            .set_response_rules(vec![crate::response_policy::ResponseRule {
+                matcher: Arc::new(|_| true),
+                query_types: vec![16],
+                action: crate::response_policy::ResponseAction::Refused,
+            }])
+            .unwrap();
+        let resolver = Arc::new(resolver);
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(Arc::clone(&resolver)));
+        let budget = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let reply = answer_outbound_datagram(&sample_query(0xf0, 16), &cell, &budget)
+            .await
+            .expect("a response-rule verdict never draws a permit");
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::Refused
+        );
+
+        let reply = answer_wire(&sample_query(0xf1, 16), &resolver, &budget)
+            .await
+            .unwrap()
+            .expect("the stream lane takes the same local verdict");
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::Refused
+        );
+    }
+
+    // ---- `type: dns` outbound exchange (issue #974) ----
+
+    fn make(ip: IpAddr) -> Arc<Resolver> {
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "example.com",
+            crate::resolver::HostEntry::Addresses(vec![ip]),
+        );
+        Arc::new(crate::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ))
+    }
+
+    async fn outbound_exchange(
+        client: &mut tokio::io::DuplexStream,
+        query: &[u8],
+    ) -> Option<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let len = (query.len() as u16).to_be_bytes();
+        client.write_all(&len).await.unwrap();
+        client.write_all(query).await.unwrap();
+        client.flush().await.unwrap();
+        let mut prefix = [0u8; 2];
+        client.read_exact(&mut prefix).await.ok()?;
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        client.read_exact(&mut body).await.ok()?;
+        Some(body)
+    }
+
+    /// A `type: dns` leaf serves length-prefixed DNS on the caller's
+    /// in-process stream through the cell's current generation.
+    #[tokio::test]
+    async fn outbound_stream_answers_and_follows_generation_swaps() {
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        let serve = tokio::spawn(serve_dns_outbound_stream(server, Arc::clone(&cell), budget));
+
+        let reply = outbound_exchange(&mut client, &sample_query(1, 1))
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.metadata.id, 1);
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.1".parse().unwrap()));
+
+        // A reload's new slot reaches the already-open stream.
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.2".parse().unwrap())));
+        let reply = outbound_exchange(&mut client, &sample_query(2, 1))
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.metadata.id, 2);
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.2".parse().unwrap()));
+
+        drop(client);
+        serve.await.unwrap().unwrap();
+    }
+
+    /// Disabled and unbound views both answer SERVFAIL in-band — the leaf
+    /// never substitutes an OS or public resolver.
+    #[tokio::test]
+    async fn outbound_stream_disabled_and_unbound_answer_servfail() {
+        for cell in [
+            {
+                let cell = new_dns_outbound_cell();
+                *cell.write() = Some(new_resolver_slot_state(
+                    make("10.0.0.1".parse().unwrap()),
+                    false,
+                ));
+                cell
+            },
+            new_dns_outbound_cell(),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+            let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+            let reply = outbound_exchange(&mut client, &sample_query(0x55, 1))
+                .await
+                .expect("SERVFAIL is still an answer");
+            let msg = Message::from_vec(&reply).unwrap();
+            assert_eq!(msg.metadata.id, 0x55);
+            assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
+            drop(client);
+            serve.await.unwrap().unwrap();
+        }
+    }
+
+    /// The enabled→disabled verdict travels with the generation: an open
+    /// stream serves SERVFAIL as soon as a disabled slot lands, then
+    /// recovers when a re-enabled one follows — the cell keeps them
+    /// atomic (issue #974).
+    #[tokio::test]
+    async fn outbound_stream_enabled_bit_swaps_atomically() {
+        let cell = new_dns_outbound_cell();
+        let slot = new_resolver_slot(make("10.0.0.1".parse().unwrap()));
+        *cell.write() = Some(Arc::clone(&slot));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+
+        let reply = outbound_exchange(&mut client, &sample_query(1, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::NoError
+        );
+        *slot.write() = ResolverGen {
+            resolver: make("10.0.0.1".parse().unwrap()),
+            enabled: false,
+        };
+        let reply = outbound_exchange(&mut client, &sample_query(2, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+        *slot.write() = ResolverGen {
+            resolver: make("10.0.0.3".parse().unwrap()),
+            enabled: true,
+        };
+        let reply = outbound_exchange(&mut client, &sample_query(3, 1))
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.3".parse().unwrap()));
+        drop(client);
+        serve.await.unwrap().unwrap();
+    }
+
+    /// Datagram path: a query through `answer_outbound_datagram` resolves
+    /// through the cell's current generation, and a disabled one SERVFAILs.
+    #[tokio::test]
+    async fn outbound_datagram_answers_and_follows_swaps() {
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.5".parse().unwrap())));
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+
+        let reply = answer_outbound_datagram(&sample_query(9, 1), &cell, &budget)
+            .await
+            .unwrap();
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.metadata.id, 9);
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.5".parse().unwrap()));
+
+        *cell.write() = Some(new_resolver_slot_state(
+            make("10.0.0.6".parse().unwrap()),
+            false,
+        ));
+        let reply = answer_outbound_datagram(&sample_query(10, 1), &cell, &budget)
+            .await
+            .unwrap();
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::ServFail
+        );
+    }
+
+    /// The datagram path never waits on a saturated upstream budget — a
+    /// full semaphore drops the exchange like a lost packet.
+    #[tokio::test]
+    async fn outbound_datagram_saturated_budget_drops() {
+        let cell = new_dns_outbound_cell();
+        // The resolver has no upstream it could reach anyway; the permit
+        // check must fire before the query ever looks at it.
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = Arc::clone(&budget).acquire_owned().await.unwrap();
+        // A locally answerable query bypasses the budget entirely.
+        assert!(
+            answer_outbound_datagram(&sample_query(1, 1), &cell, &budget)
+                .await
+                .is_some(),
+            "local answers never draw a permit"
+        );
+        // An upstream-bound query — `uncached.example` is not in hosts —
+        // drops when no permit is free.
+        let upstream_query = {
+            let mut q = Vec::new();
+            q.extend_from_slice(&3u16.to_be_bytes());
+            q.extend_from_slice(&[0x01, 0x00]);
+            q.extend_from_slice(&[0x00, 0x01]);
+            q.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            q.push(8);
+            q.extend_from_slice(b"uncached");
+            q.push(7);
+            q.extend_from_slice(b"example");
+            q.push(0);
+            q.extend_from_slice(&1u16.to_be_bytes());
+            q.extend_from_slice(&1u16.to_be_bytes());
+            q
+        };
+        assert!(
+            answer_outbound_datagram(&upstream_query, &cell, &budget)
+                .await
+                .is_none(),
+            "a saturated budget drops upstream-bound datagrams"
+        );
+    }
+
+    /// An undecodable datagram earns a silent drop — UDP semantics, the
+    /// client retries — never a NOERROR/SERVFAIL fabricated for wire that
+    /// is not a message. The verdict precedes even the enabled/disabled
+    /// view: an unbound cell drops malformed wire too. Well-formed
+    /// datagrams still answer (issue #974 review).
+    #[tokio::test]
+    async fn outbound_datagram_undecodable_drops_valid_answers() {
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.7".parse().unwrap())));
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+
+        // A valid-shaped A question whose ARCOUNT claims an additional
+        // record the datagram does not carry — the header parses, the
+        // message does not.
+        let mut malformed = sample_query(0x77, 1);
+        malformed[11] = 1;
+        assert!(
+            answer_outbound_datagram(&malformed, &cell, &budget)
+                .await
+                .is_none(),
+            "a header-consistent but undecodable datagram must drop"
+        );
+        assert!(
+            answer_outbound_datagram(&[0xde, 0xad], &cell, &budget)
+                .await
+                .is_none(),
+            "a sub-header datagram must drop"
+        );
+
+        let reply = answer_outbound_datagram(&sample_query(0x77, 1), &cell, &budget)
+            .await
+            .expect("a well-formed query still answers");
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.7".parse().unwrap()));
+
+        // The same malformed wire against an unbound view drops rather
+        // than earning the disabled generation's SERVFAIL.
+        let unbound = new_dns_outbound_cell();
+        assert!(
+            answer_outbound_datagram(&malformed, &unbound, &budget)
+                .await
+                .is_none(),
+            "undecodable wire drops before the disabled verdict runs"
+        );
+    }
+
+    /// Malformed framing on the outbound TCP lane is a protocol event:
+    /// a prefix beyond the 16 KiB cap is rejected the moment it is read —
+    /// the body is never touched and no answer is fabricated — while a
+    /// one-byte prefix or a body that ends early close the stream the
+    /// same way (issue #974 review).
+    #[tokio::test]
+    async fn outbound_stream_malformed_framing_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Live-client case: the oversize prefix is a protocol verdict
+        // before any body byte — the peer sees the close immediately.
+        {
+            let cell = new_dns_outbound_cell();
+            *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+            let (mut client, server) = tokio::io::duplex(4096);
+            let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+            let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+            client
+                .write_all(&(OUTBOUND_TCP_FRAME_MAX as u16 + 1).to_be_bytes())
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            assert_eq!(
+                client.read(&mut [0u8; 1]).await.unwrap(),
+                0,
+                "an oversize prefix must close without fabricating an answer"
+            );
+            assert!(serve.await.unwrap().is_err());
+        }
+
+        // EOF cases: a partial prefix and a partial body each end the
+        // stream on the read error — the client dropping is what makes
+        // the truncation visible.
+        for bytes in [vec![0x00], {
+            // A prefix promising 64 bytes with only 4 arriving.
+            let mut q = Vec::new();
+            q.extend_from_slice(&64u16.to_be_bytes());
+            q.extend_from_slice(&sample_query(1, 1)[..4]);
+            q
+        }] {
+            let cell = new_dns_outbound_cell();
+            *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+            let (mut client, server) = tokio::io::duplex(4096);
+            let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+            let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+            client.write_all(&bytes).await.unwrap();
+            drop(client);
+            assert!(
+                serve.await.unwrap().is_err(),
+                "a truncated frame must end the stream"
+            );
+        }
+    }
+
+    /// The 16 KiB cap is a boundary, not a rounding: exactly 16384 bytes
+    /// still crosses the prefix gate and — decodable here — earns an
+    /// answer, while 16385 closes the stream unread (issue #974 review).
+    /// Undecodable wire at any size closes without an answer.
+    #[tokio::test]
+    async fn outbound_stream_undecodable_and_frame_cap_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+
+        // Exactly the cap: a decodable query carrying a ~16 KiB
+        // private-use additional record (opaque rdata, nothing to parse)
+        // — the frame passes the prefix gate and answers, proving 16384
+        // is served.
+        let mut big = sample_query(0x41, 1);
+        big[11] = 1; // ARCOUNT=1
+        let rdlen = OUTBOUND_TCP_FRAME_MAX - big.len() - 11;
+        big.push(0); // additional: root name
+        big.extend_from_slice(&65280u16.to_be_bytes()); // private QTYPE range
+        big.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        big.extend_from_slice(&0u32.to_be_bytes()); // TTL
+        big.extend_from_slice(&(rdlen as u16).to_be_bytes());
+        big.resize(OUTBOUND_TCP_FRAME_MAX, 0);
+        assert_eq!(big.len(), OUTBOUND_TCP_FRAME_MAX);
+        let reply = outbound_exchange(&mut client, &big)
+            .await
+            .expect("a 16 KiB decodable frame must be served");
+        assert_eq!(Message::from_vec(&reply).unwrap().metadata.id, 0x41);
+
+        // ARCOUNT=1 with no additional record: header-consistent,
+        // undecodable — a protocol event like the short body, not a
+        // query. The stream closes without NOERROR or SERVFAIL.
+        let mut malformed = sample_query(0x66, 1);
+        malformed[11] = 1;
+        client
+            .write_all(&(malformed.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&malformed).await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(
+            client.read(&mut [0u8; 1]).await.unwrap(),
+            0,
+            "undecodable wire must close without fabricating an answer"
+        );
+        drop(client);
+        serve.await.unwrap().unwrap();
+    }
+
+    /// A client half-close is not abandonment: the pending frame still
+    /// earns its answer, then the stream finishes on the drained EOF
+    /// (issue #974 review).
+    #[tokio::test]
+    async fn outbound_stream_half_close_drains_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cell = new_dns_outbound_cell();
+        *cell.write() = Some(new_resolver_slot(make("10.0.0.1".parse().unwrap())));
+        let (mut client, server) = tokio::io::duplex(4096);
+        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+        let serve = tokio::spawn(serve_dns_outbound_stream(server, cell, budget));
+
+        let query = sample_query(0x33, 1);
+        client
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&query).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut prefix = [0u8; 2];
+        client.read_exact(&mut prefix).await.unwrap();
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        client.read_exact(&mut body).await.unwrap();
+        let msg = Message::from_vec(&body).unwrap();
+        assert_eq!(msg.metadata.id, 0x33);
+        assert_eq!(msg.answers[0].data, RData::A("10.0.0.1".parse().unwrap()));
+
+        // After the drained answer, FIN — no further frames, no hang.
+        assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
+        serve.await.unwrap().unwrap();
+    }
+
+    /// `disabled_answer` mirrors `handle_query`'s taxonomy: silence for a
+    /// response packet or a truncated frame, NOTIMP for a non-QUERY
+    /// opcode, FORMERR for a multi-question, SERVFAIL for a good query.
+    #[test]
+    fn disabled_answer_matches_handle_query_taxonomy() {
+        // Response packets and truncated frames earn silence.
+        let mut as_response = sample_query(1, 1);
+        as_response[2] |= 0x80;
+        assert!(disabled_answer(&as_response).is_none());
+        assert!(disabled_answer(&[0u8; 5]).is_none());
+        // Non-QUERY opcode → NOTIMP.
+        let mut iquery = sample_query(2, 1);
+        iquery[2] |= 0x08; // opcode 1 (IQUERY)
+        let reply = disabled_answer(&iquery).unwrap();
+        assert_eq!(
+            Message::from_vec(&reply).unwrap().metadata.response_code,
+            ResponseCode::NotImp
+        );
+        // QDCOUNT 0 is a no-answer; multi-question is FORMERR.
+        let mut no_question = sample_query(3, 1);
+        no_question[5] = 0;
+        assert!(disabled_answer(&no_question).is_none());
+        let mut two_questions = sample_query(4, 1);
+        two_questions[5] = 2;
+        assert_eq!(
+            Message::from_vec(&disabled_answer(&two_questions).unwrap())
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::FormErr
+        );
+        // A normal query answers SERVFAIL with the id echoed.
+        let reply = disabled_answer(&sample_query(0x77, 1)).unwrap();
+        let msg = Message::from_vec(&reply).unwrap();
+        assert_eq!(msg.metadata.id, 0x77);
+        assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// `fit_udp_response` honours the advertised EDNS bound — an oversize
+    /// answer drops records back-to-front and sets TC like a real UDP
+    /// server, and a query without OPT keeps the classic 512 ceiling.
+    #[test]
+    fn fit_udp_response_truncates_to_the_advertised_bound() {
+        use hickory_proto::rr::rdata::TXT;
+        use std::str::FromStr;
+        // ~700 bytes: one TXT answer carrying three near-max
+        // character-strings (255 is the per-string cap).
+        let build = |id: u16| {
+            let mut msg = Message::new(id, MessageType::Response, OpCode::Query);
+            let chunk = "x".repeat(250);
+            msg.add_answer(Record::from_rdata(
+                hickory_proto::rr::Name::from_str("example.com.").unwrap(),
+                300,
+                RData::TXT(TXT::new(vec![chunk.clone(), chunk.clone(), chunk])),
+            ));
+            msg.to_vec().unwrap()
+        };
+        let response = build(1);
+        assert!(response.len() > 512);
+        // No OPT on the query → 512 bound, TC set, still decodable.
+        let plain_query = Message::from_vec(&sample_query(1, 1)).unwrap();
+        let fitted = fit_udp_response(&plain_query, &response);
+        assert!(fitted.len() <= 512);
+        let msg = Message::from_vec(&fitted).unwrap();
+        assert!(msg.metadata.truncation);
+        // An EDNS 2048 payload passes unmodified.
+        let mut edns_query = Message::from_vec(&sample_query(1, 1)).unwrap();
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_max_payload(2048);
+        edns_query.set_edns(edns);
+        let fitted = fit_udp_response(&edns_query, &response);
+        assert_eq!(fitted, response);
+    }
 }
+
+#[cfg(test)]
+#[path = "server_admission_tests.rs"]
+mod admission_tests;
+#[cfg(test)]
+#[path = "server_budget_tests.rs"]
+mod budget_tests;

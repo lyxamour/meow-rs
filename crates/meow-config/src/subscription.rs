@@ -1,5 +1,5 @@
 use crate::raw::{RawConfig, RawProxyGroup};
-use serde_yaml::Value;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -224,7 +224,29 @@ pub fn remove_subscription_contribution(raw: &mut RawConfig, name: &str) {
 /// entry re-created under the same name (issue #640 review). Rules are
 /// clamped as a multiset: each subscription keeps at most as many
 /// claims on a string as physical copies remain.
-pub fn reconcile_contribution_claims(raw: &mut RawConfig) {
+///
+/// `prior_rules` is the rules list as it was BEFORE the edit. Count-based
+/// clamping alone cannot distinguish identical strings (issue #1062
+/// review): with a feed copy and an operator copy of one rule string
+/// coexisting, deleting either occurrence leaves the same post-edit
+/// document, but only the deletion of the *feed* copy would strand the
+/// operator's own rule under feed leniency/bookkeeping. Provenance of
+/// the survivors is indistinguishable, so the claims are invalidated
+/// outright — strict, never lenient — whenever BOTH:
+///
+/// - unclaimed copies of the string existed pre-edit (`claims < prior`)
+///   — pure feed-owned duplicates are unambiguous and keep their claims,
+///   since every survivor is genuinely feed-contributed, and
+/// - the edit reduced the string's physical count (`post < prior`) —
+///   additions and count-preserving rewrites keep the ownership counts
+///   fungible-consistent, and leniency can never activate while
+///   physical copies outnumber claims.
+///
+/// The cost of invalidation is deliberately fail-closed: a genuinely
+/// feed-owned survivor loses its leniency and its subtraction tracking
+/// (it is adopted as local content) rather than an operator-authored
+/// copy ever inheriting feed leniency.
+pub fn reconcile_contribution_claims(raw: &mut RawConfig, prior_rules: &[String]) {
     let Some(subs) = raw.subscriptions.as_mut() else {
         return;
     };
@@ -249,29 +271,60 @@ pub fn reconcile_contribution_claims(raw: &mut RawConfig) {
     for r in raw.rules.as_deref().unwrap_or(&[]) {
         *available_rules.entry(r.as_str()).or_default() += 1;
     }
+    // Conservative invalidation (see the doc comment): claims are
+    // pre-edit state — the edit sections never rewrite `applied_rules` —
+    // and the aggregate across subscriptions is what leniency arithmetic
+    // compares against physical copies.
+    let mut prior_physical: HashMap<&str, usize> = HashMap::new();
+    for r in prior_rules {
+        *prior_physical.entry(r.as_str()).or_default() += 1;
+    }
+    let mut aggregate_claims: HashMap<&str, usize> = HashMap::new();
+    for s in subs.iter() {
+        for r in &s.applied_rules {
+            *aggregate_claims.entry(r.as_str()).or_default() += 1;
+        }
+    }
+    // Owned strings: the claim keys borrow the subscription entries the
+    // mutation loop below rewrites.
+    let mut invalidated: HashSet<String> = HashSet::new();
+    for (rule, claimed) in &aggregate_claims {
+        let prior = prior_physical.get(rule).copied().unwrap_or(0);
+        let post = available_rules.get(rule).copied().unwrap_or(0);
+        if *claimed < prior && post < prior {
+            invalidated.insert((*rule).to_string());
+        }
+    }
     for s in subs.iter_mut() {
         s.applied_proxies.retain(|n| present_proxies.contains(n));
         s.applied_groups
             .retain(|n| present_groups.contains(n.as_str()));
-        s.applied_rules
-            .retain(|r| match available_rules.get_mut(r.as_str()) {
+        s.applied_rules.retain(|r| {
+            if invalidated.contains(r.as_str()) {
+                return false;
+            }
+            match available_rules.get_mut(r.as_str()) {
                 Some(n) if *n > 0 => {
                     *n -= 1;
                     true
                 }
                 _ => false,
-            });
+            }
+        });
     }
 }
 
 /// Fetch a Clash YAML subscription and extract proxies, groups, and rules.
 /// `strict` (issue #533) turns payload shape defects — a `proxy-groups`
 /// section that fails to deserialize, a `proxies` entry that isn't a
-/// mapping — into hard errors instead of warn-and-skip, so a garbled
-/// subscription cannot silently empty every group under `strict: true`.
-/// `download_proxy` routes the fetch through a resolved proxy/group — the
-/// subscription's `proxy:` field, resolved by the caller against the live
-/// route map (issue #625).
+/// mapping — into [`PayloadDefect`] errors instead of warn-and-skip, so a
+/// garbled subscription cannot silently empty every group under
+/// `strict: true`. Those defects are *remote-payload* class: the caller
+/// degrades — stamps `last_updated`, retains the previously applied
+/// contribution, retries at `interval` — rather than aborting boot or a
+/// config commit over third-party bytes. `download_proxy` routes the
+/// fetch through a resolved proxy/group — the subscription's `proxy:`
+/// field, resolved by the caller against the live route map (issue #625).
 pub async fn fetch_subscription(
     url: &str,
     strict: bool,
@@ -289,6 +342,10 @@ pub async fn fetch_subscription(
 /// mode) as opposed to a transport failure — re-fetching the same URL
 /// reproduces the same error, so periodic refreshers stamp `last_updated`
 /// and honor `interval` instead of retrying every pass (issue #533 review).
+/// The payload is remote-origin content: `strict` keeps it parseable-or-
+/// rejected inside this function, but the *consequence* belongs to the
+/// caller — degrade and retry at the configured cadence, never a
+/// daemon-wide kill switch on bytes the operator cannot edit.
 /// Reachable via `err.downcast_ref::<PayloadDefect>()` on the
 /// `anyhow::Error` [`fetch_subscription`] returns.
 #[derive(Debug)]
@@ -316,36 +373,45 @@ pub fn parse_subscription_yaml(
             "subscription YAML exceeds the nesting-depth limit"
         ));
     }
-    let mut root: Value =
-        serde_yaml::from_str(text).map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
-    // Expand `<<: *anchor` merge keys so subscriptions that share anchor
-    // blocks (rule-anchor patterns, common in upstream mihomo configs) parse.
-    root.apply_merge()
-        .map_err(|e| anyhow::anyhow!("YAML merge expand error: {e}"))?;
+    // `<<: *anchor` merge keys expand under `MergeKeyPolicy::Merge` (the
+    // shared ingest-options default) so subscriptions that share anchor
+    // blocks (rule-anchor patterns, common in upstream mihomo configs)
+    // parse.
+    let root: Value =
+        crate::parse_yaml_value(text).map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
     let mapping = root
-        .as_mapping()
+        .as_object()
         .ok_or_else(|| anyhow::anyhow!("subscription root is not a mapping"))?;
 
     // Extract proxies
-    let proxies_key = Value::String("proxies".to_string());
-    let proxies_val = mapping.get(&proxies_key).ok_or_else(|| {
-        let keys: Vec<String> = mapping
-            .keys()
-            .filter_map(|k| k.as_str().map(std::string::ToString::to_string))
-            .collect();
+    let proxies_val = mapping.get("proxies").ok_or_else(|| {
+        let keys: Vec<String> = mapping.keys().cloned().collect();
         anyhow::anyhow!("subscription missing 'proxies' key; found keys: {keys:?}")
     })?;
     let proxies_seq = proxies_val
-        .as_sequence()
+        .as_array()
         .ok_or_else(|| anyhow::anyhow!("'proxies' is not a sequence"))?;
 
     let mut proxies = Vec::new();
     for proxy in proxies_seq {
-        if let Value::Mapping(map) = proxy {
-            let hm: HashMap<String, Value> = map
-                .iter()
-                .filter_map(|(k, v)| k.as_str().map(|ks| (ks.to_string(), v.clone())))
-                .collect();
+        if let Value::Object(_) = proxy {
+            // Re-deserialise the node into the backend-agnostic value type
+            // the public `SubscriptionData.proxies` field exposes. A key
+            // that isn't a string or a value the JSON model can't hold
+            // (e.g. a YAML `!tag`) is a shape defect: hard error under
+            // `strict`, warn-skip otherwise (issue #533).
+            let hm: HashMap<String, Value> = match serde_json::from_value(proxy.clone()) {
+                Ok(hm) => hm,
+                Err(e) if strict => {
+                    return Err(anyhow::anyhow!(
+                        "subscription 'proxies' entry failed to convert (strict mode): {e}"
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!("subscription 'proxies' entry failed to convert; skipping: {e}");
+                    continue;
+                }
+            };
             // Subscription content is remote-controlled and lands in the
             // trusted `proxies:` list, where an `ss` node's `plugin:` would
             // reach `Command::new` — drop external-SIP003 nodes here
@@ -394,18 +460,17 @@ pub fn parse_subscription_yaml(
     // doesn't wipe the whole list: strict fails the subscription, lenient
     // warn-skips the entry — a whole-section `from_value` failure used to
     // silently yield `[]`, emptying every group on commit (issue #533).
-    let groups_key = Value::String("proxy-groups".to_string());
     let mut proxy_groups: Vec<RawProxyGroup> = Vec::new();
-    match mapping.get(&groups_key) {
+    match mapping.get("proxy-groups") {
         None => {}
         Some(v) => {
-            let Some(seq) = v.as_sequence() else {
+            let Some(seq) = v.as_array() else {
                 return Err(anyhow::anyhow!(
                     "subscription 'proxy-groups' is not a sequence"
                 ));
             };
             for entry in seq {
-                match serde_yaml::from_value::<RawProxyGroup>(entry.clone()) {
+                match serde_json::from_value::<RawProxyGroup>(entry.clone()) {
                     Ok(group) => proxy_groups.push(group),
                     Err(e) if strict => {
                         return Err(anyhow::anyhow!(
@@ -427,12 +492,11 @@ pub fn parse_subscription_yaml(
     // Extract rules — same shape-defect gating as proxies/groups: a
     // non-sequence `rules:` or a non-string entry is a payload defect, not a
     // transient condition (issue #533).
-    let rules_key = Value::String("rules".to_string());
     let mut rules: Vec<String> = Vec::new();
-    match mapping.get(&rules_key) {
+    match mapping.get("rules") {
         None => {}
         Some(v) => {
-            let Some(seq) = v.as_sequence() else {
+            let Some(seq) = v.as_array() else {
                 return Err(anyhow::anyhow!("subscription 'rules' is not a sequence"));
             };
             for entry in seq {
@@ -473,7 +537,7 @@ mod tests {
     }
 
     fn group(name: &str) -> RawProxyGroup {
-        serde_yaml::from_str(&format!("name: {name}\ntype: select\n")).unwrap()
+        serde_saphyr::from_str(&format!("name: {name}\ntype: select\n")).unwrap()
     }
 
     fn sub(name: &str) -> RawSubscription {
@@ -486,6 +550,7 @@ mod tests {
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
+            extra: Default::default(),
         }
     }
 
@@ -817,34 +882,139 @@ mod tests {
         )
         .unwrap();
         raw.proxies.as_mut().unwrap().push(proxy_entry("local"));
-        raw.rules.as_mut().unwrap().push("R1".into());
         assert_eq!(
             raw.rules.as_deref().unwrap(),
-            &["R1".to_string(), "R1".to_string(), "R1".to_string()]
+            &["R1".to_string(), "R1".to_string()]
         );
 
-        // An admin deletes the group and one `R1` copy — both claims
-        // must shrink to what physically remains.
+        // An admin deletes the group and one `R1` copy — the claim must
+        // shrink to what physically remains. Both copies are feed-owned
+        // here, so the survivor's provenance is unambiguous and the
+        // claim survives clamped rather than invalidated.
+        let prior = raw.rules.clone().unwrap();
         raw.proxy_groups.as_mut().unwrap().clear();
         raw.rules.as_mut().unwrap().remove(0);
-        reconcile_contribution_claims(&mut raw);
+        reconcile_contribution_claims(&mut raw, &prior);
 
         let s = &raw.subscriptions.as_ref().unwrap()[0];
         assert!(s.applied_groups.is_empty());
         assert_eq!(
             s.applied_rules,
-            vec!["R1".to_string(), "R1".to_string()],
-            "2 copies remain → the claim keeps 2 (first-come wins)"
+            vec!["R1".to_string()],
+            "1 copy remains → the claim keeps 1"
         );
         assert_eq!(s.applied_proxies, vec!["n1".to_string()]);
 
-        // Deleting both remaining copies releases the claim entirely.
+        // Deleting the remaining copy releases the claim entirely.
+        let prior = raw.rules.clone().unwrap();
         raw.rules.as_mut().unwrap().clear();
         raw.proxies.as_mut().unwrap().clear();
-        reconcile_contribution_claims(&mut raw);
+        reconcile_contribution_claims(&mut raw, &prior);
         let s = &raw.subscriptions.as_ref().unwrap()[0];
         assert!(s.applied_rules.is_empty());
         assert!(s.applied_proxies.is_empty());
+    }
+
+    /// Issue #1062 review: count-based reconciliation cannot tell a
+    /// feed-contributed copy of a string apart from an identical
+    /// operator-authored one. When unclaimed copies existed before the
+    /// edit, deleting an occurrence leaves survivors of indistinguishable
+    /// provenance — the operator's copy would inherit feed leniency
+    /// (and the feed's subtraction tracking) if the claim survived.
+    /// The claims on that string must be invalidated outright instead.
+    #[test]
+    fn reconcile_invalidates_claims_when_mixed_copies_shrink() {
+        let mut raw = raw_with_sub(sub("s"));
+        apply_subscription(
+            &mut raw,
+            "s",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["R1".into()],
+            },
+        )
+        .unwrap();
+        // The operator duplicates the feed rule verbatim: one claim,
+        // two physical copies — mixed provenance.
+        let prior = raw.rules.clone().unwrap();
+        raw.rules.as_mut().unwrap().push("R1".into());
+        // The append itself reduces nothing: the claim survives.
+        reconcile_contribution_claims(&mut raw, &prior);
+        assert_eq!(
+            raw.subscriptions.as_ref().unwrap()[0].applied_rules,
+            vec!["R1".to_string()],
+            "appending a copy never activates leniency — the claim clamps on"
+        );
+
+        // Delete ONE occurrence — indistinguishable whether the feed's
+        // or the operator's copy went away. The survivor must not
+        // inherit the feed claim: invalidate, never transfer.
+        let prior = raw.rules.clone().unwrap();
+        raw.rules.as_mut().unwrap().remove(0);
+        reconcile_contribution_claims(&mut raw, &prior);
+        assert!(
+            raw.subscriptions.as_ref().unwrap()[0]
+                .applied_rules
+                .is_empty(),
+            "the ambiguous survivor must be adopted as local content"
+        );
+        // The string itself is still in the ruleset — only the claim
+        // was released, so a later subscription DELETE cannot eat what
+        // may be the operator's own copy.
+        assert_eq!(raw.rules.as_deref().unwrap(), &["R1".to_string()]);
+    }
+
+    /// The invalidation is precise, not blanket: claims on strings the
+    /// edit never touched survive, and a pure feed-owned duplicate keeps
+    /// its claim on the survivor of a deletion — provenance there is
+    /// certain (every copy is feed-contributed), so leniency and
+    /// subtraction tracking both stay correct.
+    #[test]
+    fn reconcile_keeps_claims_with_certain_provenance() {
+        let mut raw = raw_with_sub(sub("s"));
+        apply_subscription(
+            &mut raw,
+            "s",
+            SubscriptionData {
+                proxies: Vec::new(),
+                proxy_groups: Vec::new(),
+                rules: vec!["FEEDONLY".into(), "FEEDONLY".into(), "SINGLE".into()],
+            },
+        )
+        .unwrap();
+        // An edit that only touches an unrelated string: both claims
+        // survive — the unedited-duplicates leniency regression guard.
+        let prior = raw.rules.clone().unwrap();
+        raw.rules.as_mut().unwrap().push("LOCAL".into());
+        reconcile_contribution_claims(&mut raw, &prior);
+        assert_eq!(
+            raw.subscriptions.as_ref().unwrap()[0].applied_rules,
+            vec![
+                "FEEDONLY".to_string(),
+                "FEEDONLY".to_string(),
+                "SINGLE".to_string()
+            ],
+            "untouched strings keep their claims"
+        );
+
+        // Delete one copy of the pure feed-owned duplicate: the survivor
+        // is certainly feed-contributed, so the claim clamps to it.
+        let prior = raw.rules.clone().unwrap();
+        let pos = raw
+            .rules
+            .as_ref()
+            .unwrap()
+            .iter()
+            .position(|r| r == "FEEDONLY")
+            .unwrap();
+        raw.rules.as_mut().unwrap().remove(pos);
+        reconcile_contribution_claims(&mut raw, &prior);
+        assert_eq!(
+            raw.subscriptions.as_ref().unwrap()[0].applied_rules,
+            vec!["FEEDONLY".to_string(), "SINGLE".to_string()],
+            "a pure feed duplicate's survivor keeps exactly one claim"
+        );
     }
 
     /// `DELETE` drops only the tracked contribution — a subscription that

@@ -13,8 +13,9 @@
 //! running binary is the worst case of both: the user cannot fix it by editing
 //! their config at all.
 //!
-//! This adapter is the third option, and the shape `apply_dialer_proxies`
-//! already uses for a malformed `dialer-proxy` (`MALFORMED_DIALER_PREFIX`):
+//! This adapter is the third option, and the shape the dialer-proxy
+//! builder already uses for a malformed `dialer-proxy`
+//! (`MALFORMED_DIALER_PREFIX`):
 //! the name stays bound, every dial fails loudly naming the node and the
 //! reason, and health reports dead so `url-test` / `fallback` route around it
 //! the same way they route around any down node. A rule, or a group with
@@ -32,10 +33,19 @@ use meow_common::{
     AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnavailableCause {
+    /// The running binary does not carry the requested protocol/plugin.
+    BuildGap,
+    /// The declaration itself is invalid in every build.
+    InvalidConfiguration,
+}
+
 pub struct UnavailableAdapter {
     name: String,
     reason: String,
     declared: AdapterType,
+    cause: UnavailableCause,
     health: ProxyHealth,
 }
 
@@ -44,6 +54,15 @@ impl UnavailableAdapter {
     /// anything from the node's credential fields. `declared` is the type the
     /// node asked to be — see [`UnavailableAdapter::adapter_type`].
     pub fn new(name: impl Into<String>, reason: impl Into<String>, declared: AdapterType) -> Self {
+        Self::with_cause(name, reason, declared, UnavailableCause::BuildGap)
+    }
+
+    pub fn with_cause(
+        name: impl Into<String>,
+        reason: impl Into<String>,
+        declared: AdapterType,
+        cause: UnavailableCause,
+    ) -> Self {
         let health = ProxyHealth::new();
         // Dead from birth: this adapter has no connection to lose, and a
         // group must treat it as unusable without having to probe it first.
@@ -52,15 +71,23 @@ impl UnavailableAdapter {
             name: name.into(),
             reason: reason.into(),
             declared,
+            cause,
             health,
         }
     }
 
     fn error(&self) -> MeowError {
-        MeowError::Proxy(format!(
-            "proxy '{}' is unavailable in this build: {}",
-            self.name, self.reason
-        ))
+        let message = match self.cause {
+            UnavailableCause::BuildGap => format!(
+                "proxy '{}' is unavailable in this build: {}",
+                self.name, self.reason
+            ),
+            UnavailableCause::InvalidConfiguration => format!(
+                "proxy '{}' is unavailable: invalid configuration: {}",
+                self.name, self.reason
+            ),
+        };
+        MeowError::Proxy(message)
     }
 }
 

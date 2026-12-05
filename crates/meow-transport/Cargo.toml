@@ -29,22 +29,26 @@ tls = [
     "dep:foreign-types",
     "dep:rand",
     "dep:webpki-root-certs",
+    "dep:rustls-native-certs",
 ]
 # boring-tls: compatibility alias for `tls` (+ `reality`, which it always
 # implied) so existing `--features boring-tls` invocations and downstream
 # manifests keep building. New code should enable `tls`.
 boring-tls = ["tls", "reality"]
-# reality: xray REALITY client handshake (issue #377). The record layer, the
-# X25519 / HKDF / AEAD crypto and the browser-shaped ClientHello builder
-# (`reality_hello.rs`, issue #708) are all in-tree (`reality_tls.rs`) on top
-# of the always-present aes-gcm/hmac/sha2 deps; chacha20poly1305 covers the
-# third TLS 1.3 suite a browser hello offers. BoringSSL is used only to mint
-# the decoy P-256 key share of the `firefox` profile.
+# reality: xray REALITY client handshake (issue #377) and inbound acceptor. The record layer,
+# the X25519 / HKDF crypto (the hybrid share's ML-KEM-768 comes from
+# boring) and the browser-shaped ClientHello builder (`reality_hello.rs`,
+# issue #708) are all in-tree (`reality_tls.rs`) on top of the
+# always-present aes-gcm/hmac/sha2 deps. BoringSSL (`tls`) seals and
+# opens the records, all three TLS 1.3 suites, and mints the decoy P-256
+# key share of the `firefox` profile.
 reality = [
     "tls",
+    "boring/mlkem",
     "dep:rand",
     "dep:x25519-dalek",
-    "dep:chacha20poly1305",
+    "dep:subtle",
+    "dep:zeroize",
 ]
 ws = [
     "dep:tokio-tungstenite",
@@ -80,9 +84,9 @@ simple-obfs = ["dep:base64", "dep:rand"]
 # shadow-tls client transport (v1/v2/v3) — a real cover TLS handshake over
 # a sniffer/patcher shim, then record-framed data. Dedicated feature so
 # `tls`-only consumers (meow-dns et al.) don't compile ~1.7k lines they
-# can't use; sha1/subtle are its deps alone (hmac/sha2 stay unconditional
-# for the REALITY backend).
-shadow-tls = ["tls", "dep:sha1", "dep:subtle"]
+# can't use; subtle is its dep alone (sha2 stays unconditional for the
+# REALITY backend, and the record HMAC-SHA1 runs on BoringSSL's SHA-1).
+shadow-tls = ["tls", "dep:subtle"]
 # restls client transport — a record-level TLS client whose session_id
 # authenticates the relay and whose post-handshake records carry blake3
 # MACs + masks; `tls` supplies BoringSSL for the cover-handshake
@@ -106,7 +110,14 @@ jls = ["restls"]
 # formats. aes stays on the cipher-0.5 line (0.9.x) to share the RustCrypto
 # traits with the exotic crypts (blowfish/cast5/twofish/des); vmess's `aes`
 # 0.8 in meow-proxy is unaffected — the two majors coexist in the lockfile.
+# datagram: the connected-datagram `SocketIo` trait (`UdpSocket` impl +
+# `SO_RCVBUF`/`SO_SNDBUF`/`TOS` plumbing — the only socket2 consumer here).
+# The hysteria2 / trusttunnel-h3 QUIC drivers pull it without kcptun's
+# crypto stack; kcptun implies it.
+datagram = ["dep:socket2"]
+
 kcptun = [
+    "datagram",
     "dep:reed-solomon-erasure",
     "dep:crc32fast",
     "dep:pbkdf2",
@@ -122,7 +133,6 @@ kcptun = [
     "dep:cipher",
     "dep:twofish",
     "dep:tokio-snappy",
-    "dep:socket2",
 ]
 
 [dependencies]
@@ -156,6 +166,11 @@ httparse = { version = "1", optional = true }
 
 # reality feature — pure-Rust X25519 for the REALITY handshake.
 x25519-dalek = { workspace = true, optional = true }
+# reality feature — RAII erasure of caller-owned handshake secrets (static
+# and ephemeral X25519 private keys, ECDH/ML-KEM shared secrets, AuthKey, the
+# HKDF chain and Finished intermediates).  zeroize's volatile-write Drop is
+# the part a plain `fill(0)` cannot guarantee the compiler keeps.
+zeroize = { version = "1.9", optional = true }
 
 # kcptun feature — see the `kcptun` feature comment above for why aes is pinned
 # to the cipher-0.5 line while vmess's aes stays on 0.8.
@@ -184,7 +199,8 @@ twofish = { version = "0.8", optional = true }
 # `tokio-snappy` wraps `snap`'s frame format (wire-identical to golang/snappy's
 # Writer/Reader) over a bidirectional tokio stream. 185 lines, MIT.
 tokio-snappy = { version = "0.2", optional = true }
-# `SO_RCVBUF`/`SO_SNDBUF`/`TOS` on the kcptun UDP socket (`sockbuf`/`dscp`).
+# `SO_RCVBUF`/`SO_SNDBUF`/`TOS` on the datagram `UdpSocket` impl
+# (`sockbuf`/`dscp`); pulled in by the `datagram` feature.
 socket2 = { workspace = true, optional = true }
 
 # tls feature (BoringSSL)
@@ -203,6 +219,11 @@ foreign-types      = { workspace = true, optional = true }
 # parity with rustls and makes verification work uniformly across
 # platforms. Adds ~150 KB of DER blobs to the .rlib.
 webpki-root-certs  = { workspace = true, optional = true }
+# Optional native trust anchors for `TlsLayer::with_system_roots` (internal
+# HTTPS). Loads certificates; BoringSSL still verifies. Not a rustls
+# verifier. Platform discovery is the crate's (schannel / Keychain /
+# openssl-probe) — no hardcoded bundle path.
+rustls-native-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `test-util` enables paused-time tests (start_paused / time::advance) —
@@ -222,9 +243,18 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 regex = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+# Reference AEAD for the REALITY record layer's ChaCha20-Poly1305 suite test.
+chacha20poly1305 = { workspace = true }
+# Reference SHA-1 for the shadow-tls e2e server's record HMACs, independent of
+# the client's BoringSSL-backed HMAC-SHA1.
+sha1 = { workspace = true }
 
 [[test]]
 name = "boring_tls_test"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_server_test"
 required-features = ["tls"]
 
 [[test]]

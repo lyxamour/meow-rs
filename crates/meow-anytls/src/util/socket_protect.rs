@@ -10,6 +10,12 @@
 //! call the installed protector before `connect()` / `bind()` so the very
 //! first SYN / UDP datagram already bypasses the tunnel.
 //!
+//! The module also hosts the two dialer hooks the client can reach its
+//! server through: [`TcpDialer`], a process-wide replacement for the
+//! direct resolve+connect path, and [`TransportDialer`], a per-client
+//! hook that returns an already-connected byte stream (e.g. tunnelled
+//! through another proxy for `dialer-proxy` chaining).
+//!
 //! The protector trait and global setter are compiled only on Android. On
 //! every other target [`connect_tcp`] / [`bind_udp`] degrade to the same
 //! plain tokio code path used historically — so call sites need no `cfg`
@@ -19,7 +25,7 @@ use std::io;
 
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android {
     use super::*;
     use std::net::SocketAddr;
@@ -115,7 +121,7 @@ mod android {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 pub use android::{
     SocketProtector, clear_socket_protector, set_socket_protector, socket_protector,
 };
@@ -130,7 +136,7 @@ pub use android::{
 /// `tokio::net::lookup_host` and each resolved `SocketAddr` is tried in
 /// turn.
 pub async fn connect_tcp<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         if let Some(p) = android::socket_protector() {
             let mut last_err: Option<io::Error> = None;
@@ -161,7 +167,7 @@ pub async fn connect_tcp<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
 /// `SocketProtector` (if any) to the socket fd before `bind()`. On every
 /// other target this is equivalent to [`UdpSocket::bind`].
 pub async fn bind_udp<A: ToSocketAddrs>(local: A) -> io::Result<UdpSocket> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
     {
         if let Some(p) = android::socket_protector() {
             let resolved = tokio::net::lookup_host(local)
@@ -220,8 +226,34 @@ pub fn tcp_dialer() -> Option<std::sync::Arc<dyn TcpDialer>> {
     TCP_DIALER.read().ok().and_then(|g| g.clone())
 }
 
+/// The boxed future a [`TransportDialer`] resolves to the connected
+/// chained stream.
+pub type TransportDialFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = io::Result<Box<dyn crate::util::SyncStream>>> + Send + 'a>,
+>;
+
+/// Pluggable per-client transport dialer — the `dialer-proxy` chain's
+/// counterpart of [`TcpDialer`].
+///
+/// [`TcpDialer`] is the process-wide hook for *direct* reachability (the
+/// host's resolver + socket-protector stack) and still yields a
+/// `TcpStream`. A `TransportDialer` is installed on one
+/// [`Client`](crate::client::Client) and returns whatever already-
+/// connected byte stream the host built — typically a connection
+/// tunnelled through another proxy — so the return is a boxed
+/// [`SyncStream`](crate::util::SyncStream), not a socket. The client runs
+/// its TLS handshake and the AnyTLS session over it unchanged; pooling
+/// stays correct because the field is fixed per client, so a session
+/// pool never mixes transport classes.
+pub trait TransportDialer: Send + Sync {
+    /// Dial `host:port` and return the connected transport — raw bytes;
+    /// the client layers TLS on it through [`crate::util::TlsConnect`]
+    /// itself. `host` may be a hostname or an IP literal.
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> TransportDialFuture<'a>;
+}
+
 /// Split a `host:port` / `[v6]:port` address string.
-fn split_host_port(addr: &str) -> Option<(&str, u16)> {
+pub(crate) fn split_host_port(addr: &str) -> Option<(&str, u16)> {
     let (host, port) = addr.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
     let host = host
@@ -238,11 +270,21 @@ fn split_host_port(addr: &str) -> Option<(&str, u16)> {
 /// Dial a `host:port` address string, preferring the installed [`TcpDialer`]
 /// and falling back to [`connect_tcp`] (system resolver + optional
 /// protector) when none is installed or the address doesn't split.
+///
+/// Socket tuning is applied here at the dispatch: a host-installed dialer
+/// already applied the host app's outbound keepalive policy inside its own
+/// connect path (meow-common's `connect_tcp`), so bridge-owned streams get
+/// only `TCP_NODELAY` — the standalone fallback keeps this crate's default
+/// keepalive posture.
 pub async fn connect_tcp_addr(addr: &str) -> io::Result<TcpStream> {
     if let (Some(dialer), Some((host, port))) = (tcp_dialer(), split_host_port(addr)) {
-        return dialer.dial(host, port).await;
+        let stream = dialer.dial(host, port).await?;
+        crate::util::set_nodelay(&stream, addr);
+        return Ok(stream);
     }
-    connect_tcp(addr).await
+    let stream = connect_tcp(addr).await?;
+    crate::util::configure_tcp_stream(&stream, addr);
+    Ok(stream)
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@
 use meow_common::{Metadata, Rule, RuleMatchHelper};
 use meow_config::raw::RawConfig;
 use meow_tunnel::match_engine::{match_rules, DomainIndex};
-use meow_tunnel::rule_ir::CompiledRuleSet;
+use meow_tunnel::rule_ir::{CompiledRuleSet, DemandGate};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,12 +89,10 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, AllocSnapshot) {
 }
 
 fn load_raw_fixture() -> RawConfig {
-    let mut value: serde_yaml::Value =
-        serde_yaml::from_str(ECH_PRESSURE_CONFIG).expect("fixture config must be valid YAML");
-    value
-        .apply_merge()
-        .expect("fixture config merge keys must expand");
-    serde_yaml::from_value(value).expect("fixture config must deserialize as RawConfig")
+    // `parse_raw_yaml` applies the merge-key policy the production ingest
+    // path uses — the fixture exercises `<<:` anchors.
+    meow_config::parse_raw_yaml(ECH_PRESSURE_CONFIG)
+        .expect("fixture config must deserialize as RawConfig")
 }
 
 fn fixture_cases() -> Vec<Metadata> {
@@ -170,6 +168,7 @@ fn measure_hot_loop(
                         std::hint::black_box(metadata),
                         std::hint::black_box(rules),
                         &|_: &str| true,
+                        DemandGate::ALL,
                     ));
                 }
             }

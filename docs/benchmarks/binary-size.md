@@ -20,13 +20,13 @@ Release profile: `lto = fat, strip = true, codegen-units = 1, panic = abort, opt
 Feature set measured:
 - **default**: `cargo build --release` (`full` bundle: ss, trojan, vless, dns-server, all listeners)
 - **minimal**: `--no-default-features --features minimal`
-  (`ss + trojan + dns-server + listener-mixed`)
+  (`ss + ss-obfs + trojan + dns-server + listener-mixed`)
 
 ## Size budgets (ADR-0007 §2)
 
 | Target | Feature set | Budget | Gate |
 |--------|------------|--------|------|
-| `aarch64-unknown-linux-musl` | minimal | ≤ 8 MiB (8,388,608 B) | **hard** (CI fails) |
+| `aarch64-unknown-linux-musl` | minimal | ≤ 8.5 MiB (8,912,896 B) | **hard** (CI fails) |
 | `mipsel-unknown-linux-musl` | minimal | ≤ 7 MiB (7,340,032 B) | **soft** (CI warns) |
 | `x86_64-unknown-linux-musl` | minimal | — | informational |
 
@@ -203,3 +203,226 @@ contributor than mux). None of those were measured against `default` at
 the time they landed either; this section only closes the mux-specific gap
 that issue #426 asked for. A follow-up audit to re-baseline `default` size
 against the full feature history is out of scope here.
+
+## SS built-in plugin transports split (perf/ss-plugin-features, U4)
+
+Measured 2026-10-28 on macOS/Apple Silicon (`uname -m` = arm64, `rustc 1.98.1
+aarch64-apple-darwin`). A/B against the unit base commit `4201881b` (built in a
+scratch checkout with the identical recipe). Release profile unchanged:
+`lto=fat, strip=true, codegen-units=1, panic=abort, opt-level="z"`.
+
+Attribution caveat: the A/B spans `4201881b..f5a1b4ca` — 25 `main`
+commits, not this PR alone — so the −254 KiB delta below is the
+*cumulative* effect of everything that landed in the window (this split
+plus upstream work such as the BoringSSL record layer, splice relay and
+v2ray-plugin Mux.Cool framing); it is not a clean per-PR measurement.
+
+The change splits the four heavier built-in SIP003 transports
+(`gost-plugin`, `shadow-tls`, `restls`, `jls`) out of `ss` into their own
+opt-in features. `minimal`'s `ss` contract narrows to simple-obfs +
+v2ray-plugin; `default`/`full` still bundle all four, so release binaries
+are expected ~unchanged. `kcptun`/`ech-tls-tunnel` were already separate
+features and only gained explicit disabled-name error arms.
+
+Build commands:
+
+```bash
+# minimal A/B
+cargo zigbuild --release --no-default-features --features minimal \
+  --target x86_64-unknown-linux-musl --bin meow      # musl
+cargo build --release --no-default-features --features minimal --bin meow   # host
+# default A/B
+cargo zigbuild --release --target x86_64-unknown-linux-musl --bin meow      # musl
+cargo build --release --bin meow                                           # host
+```
+
+| Target | Profile | Before (`4201881b`) | After (U4) | Delta |
+|--------|---------|--------------------:|-----------:|------:|
+| `x86_64-unknown-linux-musl` | minimal | 10,263,808 B (~9.79 MiB) | 10,003,680 B (~9.54 MiB) | **−260,128 B (~−254 KiB, −2.5%)** |
+| `x86_64-unknown-linux-musl` | default | 15,153,992 B (~14.45 MiB) | 15,153,928 B (~14.45 MiB) | −64 B (≈0, as expected) |
+| `aarch64-apple-darwin` (host) | minimal | 7,038,432 B (~6.71 MiB) | 6,871,744 B (~6.55 MiB) | **−166,688 B (~−163 KiB, −2.4%)** |
+| `aarch64-apple-darwin` (host) | default | 9,967,584 B (~9.51 MiB) | 9,967,616 B (~9.51 MiB) | +32 B (≈0, as expected) |
+| `aarch64-unknown-linux-musl` | minimal | not measured (only the x86_64 leg was built) | | — |
+
+Dep-tree evidence (`cargo tree -p meow-proxy -e normal
+--no-default-features --features ss`, base vs branch): `ss`-only drops
+`curve25519-dalek` and `x25519-dalek` (the x25519 key-exchange chain used
+by the restls transport, also reached transitively via jls); identical
+at the `meow-app` level. `Cargo.lock` is unchanged — every plugin dep
+was already declared optional, so feature rewiring moves no packages.
+
+Behavior: a `plugin: gost-plugin` ss node under an `ss`-without-`gost-plugin`
+build stays bound as an unavailable placeholder — `meow -f <yml> -t`
+accepts the config (verified in both directions) and every dial through
+the node reports `plugin 'gost-plugin' is not compiled into this build;
+rebuild with \`--features gost-plugin\``; all built-in names stay reserved in
+`is_builtin_sip003_plugin` so they can never fall through to the external
+SIP003 subprocess path.
+
+## RSS via /proc on Linux — sysinfo leaves the Linux dep graph (U2)
+
+Measured 2026-10-28 on macOS/Apple Silicon (`arm64`), rustc 1.98.1
+(`aarch64-apple-darwin`), workspace release profile (`lto = true,
+strip = true, codegen-units = 1, panic = "abort", opt-level = "z"`).
+`meow-api`'s `read_rss_bytes` now reads `VmRSS:` from `/proc/self/status`
+on Linux and keeps `sysinfo` only under
+`[target.'cfg(not(target_os = "linux"))'.dependencies]` with
+`default-features = false, features = ["system"]` — dropping `rayon` (and
+its `crossbeam-deque`/`crossbeam-epoch`/`either`/`rayon-core` subtree)
+plus sysinfo's disk/network/component code from every shipped binary.
+
+Host `default` (full) feature-set A/B, same commit-parent vs. patched
+worktree, `cargo build --locked --release -p meow-app`, `wc -c`:
+
+| Target | Feature set | Before | After | Delta |
+|--------|------------|--------|-------|-------|
+| `aarch64-apple-darwin` | default (full) | 9,967,584 B (~9.50 MiB) | 9,950,880 B (~9.49 MiB) | −16,704 B |
+
+The non-zero host delta is expected, not noise: `sysinfo` stays in the
+non-Linux graph but loses its default features, so `rayon` + the
+crossbeam subtree drops out of the macOS binary as well.
+
+Cross-link musl A/B (zig 0.13.0 + cargo-zigbuild 0.23.2, same recipe on
+the base commit), `cargo zigbuild --release --locked --target
+<triple> --bin meow`, `wc -c`:
+
+| Target | Feature set | Before | After | Delta |
+|--------|------------|--------|-------|-------|
+| `x86_64-unknown-linux-musl` | default (full) | 15,153,992 B (~14.45 MiB) | 15,080,984 B (~14.38 MiB) | −73,008 B |
+| `aarch64-unknown-linux-musl` | default (full) | 12,529,688 B (~11.95 MiB) | 12,469,280 B (~11.89 MiB) | −60,408 B |
+
+The musl deltas land below early estimates because `opt-level="z"` + fat
+LTO already strips most unreachable `sysinfo`/`rayon` code; what leaves
+is the reachable procfs-parsing and work-stealing surface.
+
+Dep-graph evidence
+(`cargo tree --target x86_64-unknown-linux-musl -e normal -p meow-api`,
+before→after package-set diff): **removed** `sysinfo v0.32.1`,
+`rayon v1.12.0`, `rayon-core v1.13.0`, `crossbeam-deque v0.8.8`,
+`crossbeam-epoch v0.9.21`, `either v1.19.0`; **added** none. On
+`aarch64-apple-darwin` the same diff removes the rayon subtree but keeps
+`sysinfo v0.32.1` (now `system` component only). `Cargo.lock` is
+byte-identical — `rayon` remains locked via `criterion` (dev-dep) and
+`meow-dns`'s sysinfo dev-dep, and the lock records no target-cfg edges.
+
+## `ss-obfs`/`ss-v2ray-plugin` leave `minimal` — cap restored (2026-11-21)
+
+Measured 2026-11-21 on macOS/Apple Silicon with cargo-zigbuild + zig, the
+`--no-default-features --features minimal` aarch64-musl leg, `stat`
+bytes of the stripped binary (`lto = fat, strip = true, codegen-units = 1,
+panic = abort, opt-level = "z"`):
+
+| Build | Size | vs 8 MiB cap (8,388,608 B) |
+|-------|------|---------------------------|
+| before (`c3045b43`, `ss` still bundling both plugins) | 8,399,176 B (~8.01 MiB) | **+10,568 B over — hard gate fails** |
+| after (plugins behind `ss-obfs`/`ss-v2ray-plugin`) | 8,290,952 B (~7.91 MiB) | **−97,656 B headroom** |
+
+Delta: **−108,224 B (~−105.7 KiB)**. The two named modules contribute
+~18.7 KB of `meow_proxy` symbols (`simple_obfs` 13,356 B + `v2ray_plugin`
+5,340 B); the rest is dead-stripped machinery that only their dial paths
+instantiated — `meow_transport::simple_obfs::{client,server}` codecs, the
+`first_flight` HTTP-obfs redial shim, `plugin_util` opts helpers, and the
+WS/TLS monomorphizations LTO can now drop. `plugin:`/`plugin-opts:`
+parsing, the external SIP003 subprocess path (`PluginKind::External` +
+`"failed to start ss plugin"`), and the feature-named "not compiled into
+this build" error strings remain in the stripped binary (verified via
+`strings`). `Cargo.lock` is unchanged — `meow-transport/simple-obfs`
+stays in the graph for `snell` and `listener-shadowsocks`, which carry
+their own feature edges.
+
+Feature semantics unchanged for `default`/`full`: both features are
+re-bundled, so release binaries keep `plugin: obfs`/`simple-obfs`/
+`v2ray-plugin` working; `minimal` answers those nodes with the dead
+placeholder + feature-named dial error. `obfs-local` follows `ss-obfs`:
+compiled in it keeps spawning the SIP003 binary; compiled out it reports
+"rebuild with `--features ss-obfs`" before `Plugin::start` can run.
+
+## C-dep unwind-table suppression + zstd `default-features = false` (2026-11-21)
+
+Measured 2026-11-21 on macOS/Apple Silicon with cargo-zigbuild + zig
+0.17.1, `--no-default-features --features minimal`, same release
+profile, A/B against a same-tree baseline build (`exp-u0`/`exp-x0`).
+Baseline stripped sizes: aarch64-musl **8,290,952 B**, x86_64-musl
+**10,054,968 B**.
+
+Two changes landed:
+
+1. `zstd = { version = "0.14", default-features = false }` in the
+   workspace Cargo.toml — drops `legacy` (v0.1–v0.7 frame decoders that
+   `ZSTD_decompress` dispatches into, keeping them LTO-live), `arrays`
+   and `zdict_builder`. meow uses only `zstd::encode_all` and
+   `zstd::stream::Decoder` on current-version frames; `cargo fetch`
+   leaves `Cargo.lock` byte-identical.
+2. `.cargo/config.toml` `[env]` — target-qualified
+   `CFLAGS_<triple>` = `-fno-unwind-tables -fno-asynchronous-unwind-tables`,
+   `CXXFLAGS_<triple>` = same + ` -fno-exceptions`, for the two musl
+   triples. Both C frontends consume them: the cc crate reads the vars
+   directly, cmake-rs merges them into its `-DCMAKE_C_FLAGS`/`-DCMAKE_CXX_FLAGS`
+   configure args (verified in boring-sys's generated `flags.make` —
+   our flags sit *inside* the same `-D` value after `--target=…`, so the
+   cross-compile flags are preserved; an appended standalone `-D` would
+   have overridden them). `[env]` does not override an operator-set
+   variable, and the scoping is by compiled-for triple, not by
+   host/target role: the qualified names reach *every* musl
+   compilation — a native musl→musl build eats the same flags, its
+   build-script outputs included — while compilations for any other
+   triple (gnu/darwin target objects and host-side build-script tool
+   compilations, which resolve `CFLAGS_<host-triple>`) never read them.
+
+   Packager opt-out: exporting the same `CFLAGS_<triple>`/
+   `CXXFLAGS_<triple>` names — to the desired flags, or empty to
+   suppress them — replaces the repo defaults, because `[env]` never
+   clobbers a variable already set. A generic `CFLAGS`/`CXXFLAGS`
+   cannot remove them: cc accumulates flag vars in the order bare →
+   `HOST_`/`TARGET_`-prefixed → underscore-qualified →
+   hyphenated-qualified so the qualified value lands last, and cmake-rs
+   merges `cc::Build::get_compiler()`'s arg list — the same accumulated
+   flags — into `CMAKE_*_FLAGS`. Rebuild in a fresh
+   `CARGO_TARGET_DIR`: the boring-sys and blake3 warm object caches do
+   not sense flag changes.
+
+Per-dep consumption evidence (exp-u1, `zig ar` member scans):
+`libzstd.a` 36 members, `libblake3_neon.a`, `libmimalloc` object,
+`libssl.a` 38 members and `libcrypto.a` 76 members — all with **zero**
+`.eh_frame`; ring/boringssl hand-written `.S` objects keep 192+72 B of
+assembler CFI each (cosmetic, unavoidable).
+
+| Build | Target | Stripped | Δ vs baseline | .eh_frame | .eh_frame_hdr | .gcc_except_table |
+|-------|--------|----------|---------------|-----------|---------------|-------------------|
+| baseline | aarch64-musl | 8,290,952 B | — | 1,010,868 | 300,948 | 21,392 |
+| env flags | aarch64-musl | 8,127,680 B | **−163,272 B** | 893,304 | 275,724 | 8,964 |
+| baseline | x86_64-musl | 10,054,968 B | — | 1,093,724 | 167,716 | 19,972 |
+| env flags | x86_64-musl | 9,884,656 B | **−170,312 B** | 967,140 | 141,988 | 8,476 |
+| landed (flags + zstd) | aarch64-musl | **8,002,048 B** | **−288,904 B** | 893,280 | 275,716 | 8,964 |
+
+The zstd delta inside the landed build is −125,632 B (its earlier
+isolated A/B measured −130,752 B); both trims compose cleanly — the
+aarch64 minimal binary now sits **386,560 B under the 8 MiB hard cap**.
+
+Residual attribution (a deliberate non-result, recorded so nobody
+re-chases it): ~1.1 MiB of unwind data remains, all *outside* C-dep
+control — prebuilt std-family rlib objects ship `.eh_frame` (a libcore
+member object alone carries 21,784 B; locally compiled workspace rlibs
+emit none, so `RUSTFLAGS=-Cforce-unwind-tables=no` was verified a
+no-op), and zig compiles its bundled musl with unwind tables (174/400
+sampled cache objects carry it). Reaching those needs `-Zbuild-std` on
+nightly or upstream zig flags. Post-link `llvm-objcopy --remove-section`
+of all three sections shrank the file only 232 B — the payload bytes
+live inside `PT_LOAD` segments and cannot be reclaimed without
+relinking.
+
+## `ss-obfs` restored to `minimal` (2026-11-22)
+
+Measured 2026-11-22 on macOS/Apple Silicon with cargo-zigbuild + zig
+0.17.1, `--no-default-features --features minimal`, same release
+profile — the aarch64-musl leg the ADR-0007 hard gate runs:
+
+| Build | Size | vs 8 MiB cap (8,388,608 B) |
+|-------|------|---------------------------|
+| previous head (`minimal` without plugins, 2026-11-21 landed state) | 8,002,048 B (~7.63 MiB) | −386,560 B headroom |
+| this branch (`minimal` + `ss-obfs`) | **8,213,192 B (~7.83 MiB)** | **−175,416 B headroom** |
+
+`plugin: obfs`/`simple-obfs`/`obfs-local` nodes validate again under
+`minimal`; `plugin: v2ray-plugin` still answers with the
+`--features ss-v2ray-plugin` dead-placeholder contract. `default`/`full`
+feature sets unchanged.

@@ -110,7 +110,8 @@ proxy-providers:
       enable: true
       url: https://www.gstatic.com/generate_204
       interval: 300      # seconds between health-check sweeps
-      lazy: true         # if true, don't probe until first use
+      lazy: true         # upstream: skip sweeps while the provider is idle;
+                         # NOT honoured here (warns at load)
       expected-status: 204  # HTTP status code that counts as healthy
     override:            # optional; applied to every proxy in this provider
       skip-cert-verify: true
@@ -156,17 +157,35 @@ proxy-groups:
 | `url` | string | if `http` | — | Subscription URL. |
 | `path` | string | yes | — | Local cache path. For `http`: write fetched YAML here. For `file`: read from here. Relative paths resolved from the config file's directory. |
 | `interval` | integer | no | `0` | Refresh interval in seconds, scheduled by the refresh supervisor on every config commit. `0` or absent = no background refresh (manual `PUT /providers/proxies/{name}` still works). `file` providers re-read their file each tick — upstream instead fs-watchers file providers, so an un-`interval`ed `file` provider does not auto-reload here (divergence #2). |
-| `health-check.enable` | bool | no | `false` | Enable periodic health-check probes. |
-| `health-check.url` | string | if `enable` | — | URL used for reachability probes. |
-| `health-check.interval` | integer | no | `300` | Health-check sweep interval in seconds. |
-| `health-check.lazy` | bool | no | `false` | If true, defer first probe until the proxy is first used by a connection. (Note: provider health checks run only via the manual `/providers/proxies/{name}/healthcheck` endpoint today — nothing schedules them.) |
-| `health-check.expected-status` | integer or string | no | any 2xx | HTTP status that counts as healthy: a bare code (`204`) or a range string (`"200-299"`, `"200,204"`). |
+| `health-check.enable` | bool | no | `false` | Enable periodic health-check probes. A `health-check:` block with `enable` absent or not `true` runs no sweep but is still kept — the manual `GET .../healthcheck` endpoint and the `testUrl`/`expectedStatus` API echo honour it — and logs a `warn!` naming the provider (upstream likewise builds `HealthCheck` unconditionally; `Enable` only zeroes the ticker interval). |
+| `health-check.url` | string | no | `""` | URL used for reachability probes, stored trimmed (upstream `strings.TrimSpace`s it in `execute()`/`registerHealthCheckTask`) — no gstatic default. Empty, whitespace-only or absent means **no probes**: upstream's `NewHealthCheck` zeroes the interval on an empty url, so no sweep runs and the manual endpoint skips too (204). `enable: true` with no url additionally logs a `warn!` naming the provider. |
+| `health-check.interval` | integer | no | `300` | Health-check sweep interval in seconds, run by the refresh supervisor; `0` maps to the default `300`, never to "every tick" (mihomo). Applies only when `enable` and a non-empty `url` both hold. |
+| `health-check.timeout` | integer | no | `5000` | Per-probe timeout in milliseconds; `0` maps to `5000` like an absent value (mihomo `NewHealthCheck`), never to a 1 ms dead probe. |
+| `health-check.lazy` | bool | no | `false` | Upstream (schema default `true`) *skips* a sweep when the provider saw no traffic during the last interval — idle providers stay quiet. **Not honoured**: meow tracks no per-provider last-touch, so sweeps run every interval regardless (same precedent as group `lazy` — #555, ADR-0002); an explicit `lazy: true` logs a `warn!` naming the provider. |
+| `health-check.expected-status` | integer or string | no | any 2xx | HTTP status that counts as healthy: a bare code (`204`), codes and ranges separated by `,` or `/` (`"200-299"`, `"200/204"`), or `*` for any. Validated at load whenever the block is present — a bad spec fails the provider even with `enable: false` (upstream `NewUnsignedRanges` runs before `Enable` is read). |
 | `override` | map | no | `{}` | Key-value overrides applied to every proxy. See §Override. |
 | `filter` | string | no | `""` | Regex. Include only proxies whose `name` matches. Empty = include all. |
 | `exclude-filter` | string | no | `""` | Regex. Exclude proxies whose `name` matches. Applied after `filter`. |
 | `exclude-type` | string | no | `""` | Pipe-separated adapter type names. Exclude proxies of those types. Case-insensitive. |
 | `proxy` | string | no | `""` | Route this provider's `http` fetches through the named proxy or group, resolved against the live route map at fetch time (issue #625). `DIRECT` or absent fetches directly; an unresolvable name fails the fetch (never silently direct); whitespace-only is a build error. A named value on `file` providers warns — no fetch to chain. |
 | `dialer-proxy` | string | no | `""` | Chain every node in this provider through the named front hop (issue #489). Distinct from `proxy`: that one routes the *fetch*, this one routes each node's *dials*. |
+
+#### Filter regex flavour
+
+`filter` and `exclude-filter` compile with `fancy-regex`, so the look-around
+assertions mihomo's engine accepts work as written — including the idiom
+airport configs use to drop info nodes:
+
+```yaml
+filter: '^(?!.*(剩余流量|到期|官网|客服))'
+```
+
+Plain patterns keep the linear-time `regex`-crate path inside fancy-regex;
+only a pattern that needs backtracking (look-around, back-references) runs on
+the backtracking VM. An evaluation-time failure — a pathological pattern
+exhausting the backtracking budget — is logged and treated as a non-match:
+the node is dropped by `filter` semantics and kept by `exclude-filter`
+semantics.
 
 ### Field reference — proxy-group additions
 
@@ -229,35 +248,70 @@ Consequently, under `strict: true` a subscription group may `use:` only
 providers declared in the local config; subscription-internal provider names
 fail the strict `use:` check (issue #533 review).
 
+### Payload formats
+
+A provider body is read as YAML first: either a `proxies:` wrapper or a bare
+sequence. A body that is not a proxy list is retried as a **share-link
+list**, which is what airports answer when the request carries a `mihomo`
+`User-Agent`: the text (base64-encoded or plain) is split into lines and each
+line is read as a link.
+
+| Scheme | Notes |
+|--------|-------|
+| `ss://` | SIP002 (`ss://base64(method:password)@host:port`) and the legacy fully-encoded form; SIP003 `plugin=` supports `obfs-local`/`simple-obfs` and `v2ray-plugin` |
+| `vmess://` | v2rayN "v2" JSON: `ws`/`grpc`/`h2` transports, `tls` + `sni` |
+| `vless://` | `security=tls|reality`, `flow`, `pbk`/`sid`, `ws`/`grpc`/`http` transports |
+| `trojan://` | `sni`, `allowInsecure`, `alpn`, `ws`/`grpc` transports |
+| `hysteria2://`, `hy2://` | `obfs`/`obfs-password`, `up`/`down`, `insecure` |
+| `anytls://` | `sni`, `insecure` |
+
+Unsupported schemes (`ssr://`, `tuic://`, ...) and malformed lines are
+skipped with a warning; a body that yields no usable link is a fetch-level
+failure, so the provider keeps its last-good generation — the same treatment
+a malformed YAML body gets.
+
+The fallback exists because the same subscription URL answers with YAML to a
+clash `User-Agent` and with base64 links to `mihomo`, and meow otherwise
+ended up with an empty provider. mihomo takes the same route through
+`convert.ConvertsV2Ray`.
+
 ### Override
 
-`override:` is a free-form map whose keys are proxy config field
-names. After a proxy is loaded from a provider, each key in the
-override map is applied, overwriting the corresponding field in the
-parsed proxy config struct.
+`override:` is mihomo's provider-level node default block
+(`OverrideSchema`). It is applied at parse time, after the name filters and
+before the node is parsed, in mihomo's order: the fields are written into the
+node's mapping unconditionally, then the affixes rewrite its name.
 
-Supported override keys in M1 (a bounded set, not arbitrary):
+| Override key | Type | Effect |
+|--------------|------|--------|
+| `additional-prefix` | string | Prefixed to every member's name |
+| `additional-suffix` | string | Appended to every member's name |
+| `udp` | bool | Node-level `udp` |
+| `tfo` | bool | Node-level `tfo` |
+| `mptcp` | bool | Node-level `mptcp` |
+| `skip-cert-verify` | bool | Node-level `skip-cert-verify` |
+| `up` / `down` | string | Node-level bandwidth hints |
+| `name-cert-verify` | string | Node-level `name-cert-verify` |
+| `interface-name` | string | Node-level `interface-name` |
+| `ip-version` | string | Node-level `ip-version` |
+| `routing-mark` | integer | Node-level `routing-mark` |
+| `dialer-proxy` | string | Rewrites the node's dialer chain (see below) |
+| `udp-over-tcp`, `proxy-name`, `override-expr` | — | Warn and skip: the first is not a meow node field, the other two need upstream's regexp2 / expression evaluator |
+| Any other key | — | Warn and skip (forward compatibility) |
 
-| Override key | Type | Applied to |
-|-------------|------|-----------|
-| `skip-cert-verify` | bool | All TLS-capable proxy types |
-| `udp` | bool | All proxy types |
-| `up-speed` / `down-speed` | integer | Ignored with warn (upstream Hysteria fields; not in scope) |
-| `ip-version` | string | Ignored with warn (upstream preference field; not in scope) |
-| Any unknown key | any | **warn-once, ignore.** Forward-compat. |
+A wrongly-typed value fails the provider build — upstream's YAML unmarshal
+rejects it as well, so a typo is a startup error rather than a silently
+missing default.
 
-Override is applied at parse time, not at dial time — the override
-mutates the parsed `ProxyConfig` struct before it is built into an
-adapter. This avoids per-connection overhead and keeps the override
-logic in one place.
+Because the affixes are applied after filtering, a provider that prefixes its
+node names is still filtered on the names its feed published (upstream order:
+`provider.go` filter → `OverrideSchema.Apply` → `ParseProxy`). The prefixed
+name is what groups and rules must reference.
 
-**Divergence from upstream** — upstream applies overrides at adapter-
-build time with reflection-like field lookup. We apply at config
-parse time to a typed struct, which means only the keys we
-explicitly support are honoured. Unknown keys warn and skip.
-Classification: Class B per ADR-0002 — user's traffic still routes
-correctly through the correct adapter; only unsupported keys are
-silently no-ops (with a warn). The warn makes the gap visible.
+**Divergence from upstream** — upstream resolves the two remaining keys with
+its own regex engine and expression language; this build warns and skips
+them. Classification: Class B per ADR-0002 — routing is unaffected, and the
+warn makes the gap visible.
 
 ## Internal design
 
@@ -292,9 +346,15 @@ pub struct ProxyProvider {
     pub config: ProviderConfig,
     /// Current proxy list; updated atomically on refresh.
     pub proxies: Arc<RwLock<Vec<Arc<dyn ProxyAdapter>>>>,
-    /// Latest health-check results, keyed by proxy name.
-    pub health: Arc<RwLock<HashMap<String, ProxyHealth>>>,
 }
+```
+
+> **As shipped:** there is no `health` map on the provider — probe
+> results are recorded on each member's own `ProxyHealth`
+> (`proxy.health().record_delay`), the struct the group and delay
+> probe paths already share. See §Health-check task.
+
+```rust
 
 pub enum ProviderConfig {
     Http {
@@ -355,7 +415,8 @@ load_config() {
   4. Build Tunnel with resolved groups + provider map in AppState.
   5. Spawn background tasks:
      - One refresh task per http provider with interval > 0.
-     - One health-check sweep task per provider with health-check.enable.
+     - One health-check sweep task per provider whose health-check has
+       `enable: true` *and* a non-empty `url` (upstream `auto()`).
 }
 ```
 
@@ -381,19 +442,22 @@ impl ProxyProvider {
         // 2. Write to cache path (atomic: write tmp, rename)
         // 3. Parse into new Vec<Arc<dyn ProxyAdapter>>
         // 4. Apply filters + overrides
-        // 5. Acquire write lock on both proxies and health
-        // 6. Swap proxy list
-        // 7. Prune health map: drop entries for proxies no longer in
-        //    the new list; preserve entries for surviving proxies.
-        //    Prevents unbounded map growth and stale data on GET.
-        // 8. Release locks — groups read through Arc on next dial/sweep
+        // 5. Acquire write lock on proxies
+        // 6. Swap proxy list — as shipped there is no per-provider
+        //    health map to prune: results live on each member's own
+        //    `ProxyHealth`, so a swapped-out node's history goes with it
+        //    and a carried-over `Arc` member keeps its own.
+        // 7. Release locks — groups read through Arc on next dial/sweep
     }
 }
 ```
 
 Step 6 is intentionally passive — groups hold `Arc<ProxyProvider>` and
-read on each dial (or on URLTest/Fallback health-check sweep). There is
-no explicit notification bus. Groups that cache their resolved proxy
+read on each dial (or on URLTest/Fallback health-check sweep). Nothing
+pushes the new list to groups; the only notification lives inside the
+provider — a `members_changed` `Notify` signalled on each commit, which
+the provider's own health-check sweep waits on so a landed payload is
+probed on arrival. Groups that cache their resolved proxy
 list locally (e.g. for a Selector's current selection) need to detect
 when their selected proxy disappears after a refresh and fall back to
 the first available. **Engineer: add a `selected_still_present()` check
@@ -405,13 +469,22 @@ longer in the provider's list.** Document this with a comment.
 ```rust
 async fn health_check_loop(provider: Arc<ProxyProvider>) {
     let mut ticker = tokio::time::interval(health_check_interval);
-    if lazy {
-        // first tick waits for a connection to use a proxy from this provider
-        // (simplified: just sleep the first interval, do not track first-use)
-        ticker.tick().await;
-    }
     loop {
-        ticker.tick().await;
+        // As shipped (mihomo `setProxies` → `go hc.check()` parity): the
+        // wait also listens on the provider's member-commit Notify, so a
+        // payload landing mid-interval is probed on arrival instead of
+        // one interval late. `lazy` is not honoured — upstream skips a
+        // tick when the provider saw no traffic during the last interval,
+        // and meow tracks no per-provider last-touch (same precedent as
+        // group `lazy` — #555, ADR-0002); an explicit `lazy: true` warns
+        // at load.
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = provider.members_changed().notified() => {}
+        }
+        if provider.proxies.is_empty() || hc.url.is_empty() {
+            continue; // upstream check()/execute() skip both cases
+        }
         probe_all_proxies(&provider).await;
     }
 }
@@ -423,11 +496,19 @@ async fn probe_all_proxies(provider: &ProxyProvider) {
 }
 ```
 
-Health results are stored in `provider.health: Arc<RwLock<HashMap<String, ProxyHealth>>>`.
-The API handler for `GET /providers/proxies/:name/healthcheck` reads
-from this map. The `ProxyHealth` struct already defined by the
-api-delay-endpoints spec is reused here — providers populate it via
-the same URL probe mechanism as the delay endpoint.
+A sweep exists only where upstream's `auto()` says so — `enable` **and**
+a non-empty `url`. The rest of the block (`url`, `timeout`,
+`expected-status`) is kept either way for the manual
+`GET /providers/proxies/:name/healthcheck` endpoint and the
+`testUrl`/`expectedStatus` API echo, which upstream serves
+unconditionally (its `Enable` only zeroes the ticker interval).
+
+Health results live on each member's own `ProxyHealth`
+(`proxy.health().record_delay`) — the struct the api-delay-endpoints
+spec already defines, shared with the group and delay probe paths.
+There is no per-provider health map: the sweep records on the member
+adapters directly, so `GET /providers/proxies/:name` reads each node's
+`history` the same way `/proxies/{name}` does.
 
 ### reqwest dependency
 
@@ -489,13 +570,16 @@ GET  /providers/proxies/:name
 → Same shape, single provider. 404 if unknown.
 
 PUT  /providers/proxies/:name
-→ Trigger async refresh. Returns 204 immediately; refresh happens in background.
-  If provider is type=file, still returns 204 but refresh is a file re-read
-  (useful after the user has manually updated the file).
+→ Run the refresh in the handler and answer 204 once it completes — 503
+  when the fetch/parse failed, with the last-good list kept in place
+  (upstream likewise awaits `Update()`). For type=file the refresh is a
+  file re-read (useful after the user has manually updated the file).
 
 GET  /providers/proxies/:name/healthcheck
-→ Trigger an immediate health-check sweep for this provider. Returns 204;
-  sweep runs in background. Results visible on next GET /providers/proxies/:name.
+→ Run the sweep in the handler and answer 204 once it completes; the
+  results are already on the member `history` fields of the next
+  GET /providers/proxies/:name. A provider with no health-check `url`
+  204s without probing (upstream `execute` skips an empty testUrl).
 ```
 
 `AppState` grows a `proxy_providers: HashMap<String, Arc<ProxyProvider>>`
@@ -516,6 +600,15 @@ handlers access providers through `State<Arc<AppState>>` as today.
 | 5 | Proxy-providers feature disabled, providers in config — upstream N/A (always enabled) | A | Hard-error per provider entry instead of silent empty group. Class A: silently skipping all provider proxies causes misrouting without diagnostic. |
 | 6 | HTTP fetch failure at startup — upstream skips provider silently | B | We warn-once with the URL and error; matching the rule-provider "best-effort keep running" pattern but with a visible warn. No hard-error at startup because the cache path may still satisfy the load. |
 | 7 | Duplicate proxy name across providers — upstream last-write-wins silently | B | We warn-once per collision naming both source providers and the winning entry. Config-file order (`proxy-providers:` key order) is the deterministic iteration order; last definition wins. Warn text: `"proxy name '<name>' is defined in both provider '<A>' and provider '<B>'; using the entry from '<B>' (later in config). Rename one to disambiguate."` Once per collision per load; new collisions introduced by a refresh also warn. |
+| 8 | `RULE-SET` inside a rule-provider payload — upstream parses it and resolves the name lazily through `tunnel.RuleProviders()` at match time (a payload may reference a provider declared later; references may even cycle — the recursion just never matches) | B | We resolve eagerly against the scoped provider map, so a payload `RULE-SET` fails "unknown rule-provider". Stricter, deliberately: payloads stay self-contained and cycles are impossible. |
+| 9 | `health-check.lazy` — upstream skips a sweep when the provider saw no traffic during the last interval (schema default `true`, `lastTouch` gating) | B | We probe every interval regardless — meow tracks no per-provider last-touch (same precedent as group `lazy`, #555). An explicit `lazy: true` warns at load. |
+| 10 | Empty/absent `health-check.expected-status` — upstream means `*` (any status) | B | We mean 2xx, the shared `parse_expected` default every delay endpoint also uses. Changing it would flip group/delay semantics beyond this PR; recorded as a deliberate divergence. The API echo diverges with it: upstream reports `expectedStatus: "*"` (even for a provider with no block at all), we echo the configured string verbatim — `""` when unset or the block is absent. |
+| 11 | `expected-status` grammar — upstream also tolerates bracketed entries (`[200]`) and inverted bounds, and caps the list at 28 ranges | B | We reject brackets and inverted ranges (the stricter direction is safe there), but enforce no range cap — the divergence runs both ways: a 29+-entry list that upstream's `NewUnsignedRanges` rejects parses fine here, so not everything we accept is upstream-legal. |
+| 12 | A `use:`ing group's own health-check registration onto the provider — upstream `registerHealthCheckTask` lets a group's url/expected-status/filter/interval extend the provider's sweep set (and inherits `testUrl`/`expectedStatus` onto the group when unset) | B | Not implemented: group and provider sweeps are independent. Wiring the provider map into group parsing is out of scope. |
+| 13 | `health-check.url` absent — upstream `NewHealthCheck` zeroes the interval (no sweep; `execute` skips an empty testUrl) | B | Same observable behaviour (no sweep, manual endpoint 204s), but reached differently: we keep the url trimmed (upstream `strings.TrimSpace`s it before the empty check and the probe; no gstatic default) and filter the sweep at spawn. `enable: true` with no url additionally warns, naming the provider. |
+| 14 | `filter` / `exclude-filter` — upstream splits the value on a backtick and AND-combines the resulting patterns | B | Not implemented: the value is treated as a single pattern, so the backtick form fails to compile and the provider build errors exactly as it did before. Single-pattern configs are unaffected, and no airport config this was ported from uses the backtick form. |
+| 15 | `override.proxy-name` / `override-expr` / `udp-over-tcp` — upstream applies them (regexp2 name replacement, expression evaluator, Shadowsocks UOT) | B | Warn and skip: .NET-style replacement semantics and the expression evaluator are not ported, and meow-rs has no Shadowsocks UOT transport at the config layer. The node still routes with its published name; only the rewrite/flag is absent. |
+| 16 | Share-link payload schemes `hysteria`, `tuic`, `ssr`, `socks`/`http`, `mierus` — upstream parses them through `convert.ConvertsV2Ray` | B | Skipped with a warning, one line at a time. A payload made only of those schemes reports "no share link" rather than silently emptying the provider, and a mixed feed still yields every node meow-rs can dial. |
 
 ## Acceptance criteria
 
@@ -560,10 +653,12 @@ A PR implementing this spec must:
     `PUT /proxies/:selector_name` allows selecting any proxy currently
     in the provider's list (not a cached snapshot from before the
     refresh).
-16. Health HashMap is pruned on refresh: entries for proxies removed
-    from the subscription are dropped; entries for surviving proxies
-    are preserved. Assert `GET /providers/proxies/:name` contains no
-    stale health entries after a refresh that removes a proxy.
+16. ~~Health HashMap is pruned on refresh~~ — superseded as shipped:
+    there is no per-provider health map; probe history lives on each
+    member's `ProxyHealth`, so a refresh that drops a node drops its
+    history with it (see §Health-check task). Assert
+    `GET /providers/proxies/:name` contains no stale health entries
+    after a refresh that removes a proxy.
 17. URLTest and Fallback groups that reference providers via `use:`
     re-resolve from `provider.proxies.read()` on each sweep cycle —
     they do NOT cache the proxy list locally. Assert:
@@ -621,11 +716,11 @@ A PR implementing this spec must:
   fallback name matches for both refresh cycles.
   Upstream: upstream Selector fallback is also "first proxy"; we
   match. NOT arbitrary — must be YAML-order-stable.
-- `health_map_pruned_on_refresh` — provider with proxy A + B, health
-  data for both recorded; refresh removes proxy B; assert health map
-  contains only proxy A's entry. NOT stale data for B.
-  Upstream: no equivalent — upstream stores health by proxy name
-  without pruning. Our explicit prune prevents unbounded map growth.
+- `health_map_pruned_on_refresh` — superseded as shipped: no
+  per-provider health map exists (results live on each member's
+  `ProxyHealth`, dropped with the swapped-out adapter), so the shipped
+  analogue asserts a refresh that removes proxy B leaves no stale
+  health entry on `GET /providers/proxies/:name`.
 - `urltest_sweep_picks_up_refreshed_provider_list` — URLTest group
   references a provider; provider refreshes with a new proxy list;
   next URLTest sweep probes the new proxies. Assert sweep uses the

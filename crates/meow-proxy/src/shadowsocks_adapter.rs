@@ -1,19 +1,31 @@
 use crate::dialer::UdpTarget;
 #[cfg(feature = "ech-tls-tunnel")]
 use crate::ech_tls_tunnel::{self, EchTlsTunnelConfig};
+#[cfg(feature = "gost-plugin")]
 use crate::gost_plugin;
+#[cfg(feature = "jls")]
 use crate::jls_plugin;
 #[cfg(feature = "kcptun")]
 use crate::kcptun_plugin;
+#[cfg(feature = "restls")]
 use crate::restls_plugin;
+#[cfg(feature = "shadow-tls")]
 use crate::shadow_tls_plugin;
+#[cfg(feature = "ss-v2ray-plugin")]
 use crate::v2ray_plugin::{self, V2rayPluginConfig};
 use async_trait::async_trait;
 use meow_common::atomic::{checked_increment, AtomicU};
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
+    ProxyHealth, ProxyPacketConn, Result,
 };
+#[cfg(feature = "ss-obfs")]
 use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "shadow-tls",
+    feature = "ech-tls-tunnel"
+))]
 use meow_transport::tls::TlsLayer;
 use shadowsocks::config::{Mode, ServerAddr, ServerConfig, ServerType};
 use shadowsocks::context::{Context, SharedContext};
@@ -34,9 +46,12 @@ use std::task::{ready, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(any(feature = "restls", feature = "jls", feature = "ech-tls-tunnel"))]
+use tracing::warn;
 
 /// Built-in (native, no external process) simple-obfs configuration.
+#[cfg(feature = "ss-obfs")]
 #[derive(Debug, Clone)]
 pub enum BuiltinObfs {
     /// HTTP simple-obfs with the configured fake `Host` header.
@@ -71,13 +86,16 @@ enum PluginKind {
     /// External SIP003 plugin subprocess. The `Plugin` handle keeps the
     /// subprocess alive for the adapter's lifetime.
     External(#[allow(dead_code)] Plugin),
+    #[cfg(feature = "ss-obfs")]
     Obfs(BuiltinObfs),
+    #[cfg(feature = "ss-v2ray-plugin")]
     V2ray(V2rayPluginConfig, Option<TlsLayer>),
     /// Native gost-plugin websocket (+ optional TLS and smux) transport.
     /// `WsLayer` is built at construction so a malformed headers/path
     /// config fails once at startup, not per dial. The TLS layer is a
     /// `ReloadableTlsLayer` — file-sourced mTLS cert/key PEMs are re-stat
     /// per dial and hot-reloaded on change (issue #621).
+    #[cfg(feature = "gost-plugin")]
     Gost(
         gost_plugin::GostPluginConfig,
         Option<gost_plugin::ReloadableTlsLayer>,
@@ -85,12 +103,15 @@ enum PluginKind {
     ),
     /// Native shadow-tls transport (v1/v2/v3). `TlsLayer` is built at
     /// construction so a malformed TLS config fails once at startup.
+    #[cfg(feature = "shadow-tls")]
     ShadowTls(shadow_tls_plugin::ShadowTlsConfig, TlsLayer),
     /// Native restls transport — the record-level TLS client needs no
     /// `TlsLayer`; `RestlsPluginConfig` is validated at construction.
+    #[cfg(feature = "restls")]
     Restls(restls_plugin::RestlsPluginConfig),
     /// Native jls transport — record-level TLS 1.3 with hello-random
     /// authentication; `JlsConfig` is validated at construction.
+    #[cfg(feature = "jls")]
     Jls(jls_plugin::JlsPluginConfig),
     /// Native kcptun transport — KCP-over-UDP + smux session pool.
     /// `Arc` because the pooled client outlives a single dial.
@@ -105,10 +126,15 @@ impl PluginKind {
     /// `dial_udp` gate can't drift as variants accrete.
     fn udp_block_reason(&self) -> Option<&'static str> {
         match self {
+            #[cfg(feature = "ss-v2ray-plugin")]
             PluginKind::V2ray(..) => Some("v2ray-plugin does not support UDP relay"),
+            #[cfg(feature = "gost-plugin")]
             PluginKind::Gost(..) => Some("gost-plugin does not support UDP relay"),
+            #[cfg(feature = "shadow-tls")]
             PluginKind::ShadowTls(..) => Some("shadow-tls does not support UDP relay"),
+            #[cfg(feature = "restls")]
             PluginKind::Restls(..) => Some("restls does not support UDP relay"),
+            #[cfg(feature = "jls")]
             PluginKind::Jls(..) => Some("jls does not support UDP relay"),
             #[cfg(feature = "ech-tls-tunnel")]
             PluginKind::EchTlsTunnel(..) => Some("ech-tls-tunnel does not support UDP relay"),
@@ -120,7 +146,12 @@ impl PluginKind {
 /// Dial-relevant SS state, shared (Arc) between the adapter and any mux
 /// session so the SIP003 plugin handle stays alive for both.
 struct SsCore {
+    /// Read only by the feature-gated plugin transports (obfs TLS wrap,
+    /// v2ray/gost/shadow-tls/… WS dial); `None`/`External` go through
+    /// `server_config`, so an `ss`-only build leaves both unreferenced.
+    #[allow(dead_code, reason = "read only by feature-gated plugin arms")]
     server: SmolStr,
+    #[allow(dead_code, reason = "read only by feature-gated plugin arms")]
     port: u16,
     server_config: ServerConfig,
     context: shadowsocks::context::SharedContext,
@@ -158,20 +189,61 @@ impl ShadowsocksAdapter {
         client_fingerprint: Option<&str>,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
+        Self::build(
+            name,
+            server,
+            port,
+            password,
+            cipher,
+            udp,
+            plugin_name,
+            plugin_opts,
+            client_fingerprint,
+            dialer,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "SS node params are flat config fields; a builder adds indirection without fewer call-site args"
+    )]
+    fn build(
+        name: &str,
+        server: &str,
+        port: u16,
+        password: &str,
+        cipher: &str,
+        udp: bool,
+        plugin_name: Option<&str>,
+        plugin_opts: Option<&str>,
+        client_fingerprint: Option<&str>,
+        dialer: Arc<dyn crate::dialer::TcpDialer>,
+    ) -> Result<Self> {
+        // Consumed only by the feature-gated plugin arms below (shadow-tls's
+        // cover handshake; restls/jls warn-and-ignore) — under an `ss`-only
+        // build every consumer is cfg'd out, so pin the binding.
+        let _ = client_fingerprint;
         let cipher_kind = cipher
             .parse::<CipherKind>()
-            .map_err(|_| MeowError::Config(format!("unknown cipher: {cipher}")))?;
-        let mut server_config = ServerConfig::new((server, port), password, cipher_kind)
-            .map_err(|e| MeowError::Config(format!("invalid ss config: {e}")))?;
+            .map_err(|_| MeowError::Config("unknown cipher".to_string()))?;
+        let mut server_config =
+            ServerConfig::new((server, port), password, cipher_kind).map_err(|e| {
+                MeowError::Config(format!(
+                    "invalid ss config: {}",
+                    sanitize_server_config_error(&e)
+                ))
+            })?;
         let context = Context::new_shared(ServerType::Local);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
-        let plugin = match plugin_name {
+        let plugin = match plugin_name.filter(|name| !name.is_empty()) {
+            #[cfg(feature = "ss-obfs")]
             Some(p) if is_builtin_obfs_plugin(p) => {
                 let cfg = parse_obfs_opts(plugin_opts, server)?;
                 debug!("SS '{}' using built-in simple-obfs ({:?})", name, cfg);
                 PluginKind::Obfs(cfg)
             }
+            #[cfg(feature = "ss-v2ray-plugin")]
             Some("v2ray-plugin") => {
                 let mut cfg = v2ray_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 if cfg.host.is_empty() {
@@ -184,6 +256,7 @@ impl ShadowsocksAdapter {
                 let tls = v2ray_plugin::build_tls_layer(&cfg)?;
                 PluginKind::V2ray(cfg, tls)
             }
+            #[cfg(feature = "gost-plugin")]
             Some("gost-plugin") => {
                 let cfg = gost_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
@@ -194,6 +267,8 @@ impl ShadowsocksAdapter {
                 let ws = gost_plugin::build_ws_layer(&cfg)?;
                 PluginKind::Gost(cfg, tls, ws)
             }
+
+            #[cfg(feature = "shadow-tls")]
             Some("shadow-tls") => {
                 let cfg = shadow_tls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
@@ -203,6 +278,8 @@ impl ShadowsocksAdapter {
                 let tls = shadow_tls_plugin::build_tls_layer(&cfg, client_fingerprint)?;
                 PluginKind::ShadowTls(cfg, tls)
             }
+
+            #[cfg(feature = "restls")]
             Some("restls") => {
                 let cfg = restls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
@@ -216,6 +293,8 @@ impl ShadowsocksAdapter {
                 }
                 PluginKind::Restls(cfg)
             }
+
+            #[cfg(feature = "jls")]
             Some("jls") => {
                 let cfg = jls_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
                 debug!(
@@ -229,6 +308,7 @@ impl ShadowsocksAdapter {
                 }
                 PluginKind::Jls(cfg)
             }
+
             #[cfg(feature = "kcptun")]
             Some("kcptun") => {
                 let cfg = kcptun_plugin::parse_opts(plugin_opts.unwrap_or(""))?;
@@ -243,6 +323,7 @@ impl ShadowsocksAdapter {
                     Arc::clone(&dialer),
                 )))
             }
+
             #[cfg(feature = "ech-tls-tunnel")]
             Some("ech-tls-tunnel") => {
                 let cfg = ech_tls_tunnel::parse_opts(plugin_opts.unwrap_or(""))?;
@@ -253,10 +334,21 @@ impl ShadowsocksAdapter {
                     cfg.path,
                     cfg.ech_config.len()
                 );
+                // `client-fingerprint` selects a uTLS profile upstream; our
+                // record-level client crafts a fixed-shape ClientHello.
+                if client_fingerprint.is_some() {
+                    warn!("SS '{name}': client-fingerprint has no effect on ech-tls-tunnel");
+                }
                 let tls = ech_tls_tunnel::build_tls_layer(&cfg)?;
                 PluginKind::EchTlsTunnel(cfg, tls)
             }
+
             Some(pname) => {
+                if let Some(feature) = missing_plugin_feature(pname) {
+                    return Err(MeowError::Config(format!(
+                        "plugin '{pname}' is not compiled into this build; rebuild with `--features {feature}`"
+                    )));
+                }
                 // SIP003u: a `mode=tcp_and_udp` / `udp_only` token in plugin-opts
                 // selects whether UDP relay is tunneled through the plugin. The
                 // token is consumed here (not forwarded to the plugin process)
@@ -429,18 +521,40 @@ impl ShadowsocksAdapter {
 impl SsCore {
     /// Layer the SS crypto codec for `addr` over `transport`, an established
     /// (possibly plugin-wrapped) stream to this server. Every TCP dial goes
-    /// through here, so every SS connection gets [`SsConn`]'s
-    /// server-first handling of the deferred request header.
+    /// through here, so every SS connection gets [`SsConn`]'s handling of
+    /// the deferred request header.
     fn ss_conn<T>(&self, transport: T, addr: Address) -> Box<dyn ProxyConn>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
-        Box::new(SsConn::new(ProxyClientStream::from_stream(
-            Arc::clone(&self.context),
-            transport,
-            &self.server_config,
-            addr,
-        )))
+        let method = self.server_config.method();
+        // AEAD v1 gets the in-tree zero-copy codec; AEAD-2022, `none`, and
+        // stream ciphers stay on the crate's `ProxyClientStream`.
+        if crate::shadowsocks_fast::is_aead_v1(method) {
+            let mut salt = vec![0u8; method.salt_len()];
+            // `unique: true` registers the salt in the replay filter and
+            // re-rolls on collision — what upstream
+            // `CryptoStream::from_stream` passes for the AEAD category.
+            self.context.generate_nonce(method, &mut salt, true);
+            let fast = crate::shadowsocks_fast::SsFastStream::new(
+                transport,
+                method,
+                self.server_config.key(),
+                &salt,
+                Arc::clone(&self.context),
+                &addr,
+            );
+            return Box::new(SsConn::new(fast, method));
+        }
+        Box::new(SsConn::new(
+            ProxyClientStream::from_stream(
+                Arc::clone(&self.context),
+                transport,
+                &self.server_config,
+                addr,
+            ),
+            method,
+        ))
     }
 
     /// Dial a raw (or plugin-transported) TCP stream to the SS server and
@@ -451,6 +565,7 @@ impl SsCore {
     /// user streams regardless of which dial triggered its establishment.
     async fn dial_tcp_stream(&self, addr: Address, internal: bool) -> Result<Box<dyn ProxyConn>> {
         match &self.plugin {
+            #[cfg(feature = "ss-obfs")]
             PluginKind::Obfs(obfs) => {
                 // Open a raw TCP connection to the SS server, wrap it in the
                 // simple-obfs codec, then layer the SS crypto stream on top.
@@ -464,7 +579,18 @@ impl SsCore {
                     BuiltinObfs::Http { host } => {
                         let wrapped = HttpObfs::new(tcp, host, self.port)
                             .map_err(|e| MeowError::Config(format!("ss obfs: {e}")))?;
-                        Ok(self.ss_conn(wrapped, addr))
+                        let mut stream = self.ss_conn(wrapped, addr);
+                        use tokio::io::AsyncWriteExt;
+                        // Like mihomo, send the SS salt + target address as
+                        // the fake request's whole body at dial time rather
+                        // than coalescing it with the client's first bytes:
+                        // the client's first flight (e.g. a TLS ClientHello)
+                        // then follows as passthrough, which is what
+                        // `FirstFlight` records and can replay on a redial.
+                        // An empty write is `SsConn`'s "header now" request.
+                        let _ = stream.write(&[]).await?;
+                        stream.flush().await?;
+                        Ok(stream)
                     }
                     BuiltinObfs::Tls { server } => {
                         let wrapped = TlsObfs::new(tcp, server)
@@ -473,6 +599,7 @@ impl SsCore {
                     }
                 }
             }
+            #[cfg(feature = "ss-v2ray-plugin")]
             PluginKind::V2ray(cfg, tls) => {
                 let transport = v2ray_plugin::dial(
                     cfg,
@@ -485,6 +612,7 @@ impl SsCore {
                 .await?;
                 Ok(self.ss_conn(transport, addr))
             }
+            #[cfg(feature = "gost-plugin")]
             PluginKind::Gost(cfg, tls, ws) => {
                 let transport = gost_plugin::dial(
                     cfg,
@@ -498,6 +626,7 @@ impl SsCore {
                 .await?;
                 Ok(self.ss_conn(transport, addr))
             }
+            #[cfg(feature = "shadow-tls")]
             PluginKind::ShadowTls(cfg, tls) => {
                 let transport = shadow_tls_plugin::dial(
                     cfg,
@@ -510,12 +639,14 @@ impl SsCore {
                 .await?;
                 Ok(self.ss_conn(transport, addr))
             }
+            #[cfg(feature = "restls")]
             PluginKind::Restls(cfg) => {
                 let transport =
                     restls_plugin::dial(cfg, &self.server, self.port, &*self.dialer, internal)
                         .await?;
                 Ok(self.ss_conn(transport, addr))
             }
+            #[cfg(feature = "jls")]
             PluginKind::Jls(cfg) => {
                 let transport =
                     jls_plugin::dial(cfg, &self.server, self.port, &*self.dialer, internal).await?;
@@ -583,6 +714,7 @@ impl SsCore {
     ) -> Result<Box<dyn ProxyConn>> {
         match &self.plugin {
             PluginKind::None => Ok(self.ss_conn(stream, addr)),
+            #[cfg(feature = "ss-obfs")]
             PluginKind::Obfs(obfs) => {
                 let stream = match obfs.clone() {
                     BuiltinObfs::Http { host } => Box::new(
@@ -598,6 +730,7 @@ impl SsCore {
                 };
                 Ok(self.ss_conn(stream, addr))
             }
+            #[cfg(feature = "ss-v2ray-plugin")]
             PluginKind::V2ray(cfg, tls) => {
                 let transport = v2ray_plugin::handshake_over(
                     cfg,
@@ -616,6 +749,7 @@ impl SsCore {
                         .await?;
                 Ok(self.ss_conn(transport, addr))
             }
+            #[cfg(feature = "gost-plugin")]
             PluginKind::Gost(..) => {
                 // gost (ws+tls+smux) could terminate on a relay-supplied
                 // stream once it grows a `handshake_over` split — its `dial`
@@ -627,6 +761,7 @@ impl SsCore {
                         .into(),
                 ))
             }
+            #[cfg(feature = "shadow-tls")]
             PluginKind::ShadowTls(..) => {
                 // shadow-tls could terminate on a relay-supplied stream once
                 // it grows a `handshake_over` split — its `dial` currently
@@ -638,6 +773,7 @@ impl SsCore {
                         .into(),
                 ))
             }
+            #[cfg(feature = "restls")]
             PluginKind::Restls(..) => {
                 // restls could terminate on a relay-supplied stream once it
                 // grows a `handshake_over` split — its `dial` currently owns
@@ -649,6 +785,7 @@ impl SsCore {
                         .into(),
                 ))
             }
+            #[cfg(feature = "jls")]
             PluginKind::Jls(..) => {
                 // jls could terminate on a relay-supplied stream once it
                 // grows a `handshake_over` split — its `dial` currently owns
@@ -739,18 +876,103 @@ pub fn is_builtin_obfs_plugin(name: &str) -> bool {
 }
 
 /// Whether `name` resolves to an in-process plugin — anything else is
-/// spawned as an external SIP003 subprocess.  Must stay in sync with the
-/// dispatch match in `ShadowsocksAdapter::new` (single source of truth
-/// for `meow-config`'s dialer-injection gate, which cannot see the
-/// feature-gated `ech-tls-tunnel`/`kcptun` arms directly).
+/// spawned as an external SIP003 subprocess.  All built-in names stay
+/// listed unconditionally, even when their feature is compiled out: they
+/// remain *reserved* names that must never reach the external
+/// `Plugin::start` path — `ShadowsocksAdapter::new` reports
+/// "not compiled into this build" for them instead.
+/// `obfs-local` is deliberately *not* listed: it is the SIP003 binary
+/// name, which keeps its external-subprocess spawn wherever `ss-obfs`
+/// is compiled in and hard-errors naming the feature when it is not
+/// (see `FEATURE_GATED_PLUGINS`).
+/// Must stay in sync with the dispatch match in `ShadowsocksAdapter::new`
+/// (single source of truth for `meow-config`'s dialer-injection and
+/// external-plugin gates, which cannot see the feature-gated arms
+/// directly).
 pub fn is_builtin_sip003_plugin(name: &str) -> bool {
     is_builtin_obfs_plugin(name)
         || matches!(
             name,
-            "v2ray-plugin" | "gost-plugin" | "shadow-tls" | "restls" | "jls"
+            "v2ray-plugin"
+                | "gost-plugin"
+                | "shadow-tls"
+                | "restls"
+                | "jls"
+                | "kcptun"
+                | "ech-tls-tunnel"
         )
-        || (cfg!(feature = "ech-tls-tunnel") && name == "ech-tls-tunnel")
-        || (cfg!(feature = "kcptun") && name == "kcptun")
+}
+
+/// Every reserved SIP003 name whose transport sits behind an opt-in cargo
+/// feature, paired with the feature that re-enables it and a compile-time
+/// flag recording whether this build carries it.
+/// Single source for the "not compiled" fallback in `ShadowsocksAdapter::new`:
+/// a name listed here must never reach the external `Plugin::start` arm
+/// while its feature is compiled out — the constructor reports its identity
+/// separately. `obfs-local` is the one entry that is *not* a built-in
+/// spelling: compiled in, it keeps spawning the real SIP003 binary like
+/// any other external name; compiled out, it hard-errors alongside the
+/// built-in `obfs` spellings rather than silently running a subprocess for
+/// a transport the build deliberately dropped.
+const FEATURE_GATED_PLUGINS: &[(&str, &str, bool)] = &[
+    ("obfs", "ss-obfs", cfg!(feature = "ss-obfs")),
+    ("simple-obfs", "ss-obfs", cfg!(feature = "ss-obfs")),
+    ("obfs-local", "ss-obfs", cfg!(feature = "ss-obfs")),
+    (
+        "v2ray-plugin",
+        "ss-v2ray-plugin",
+        cfg!(feature = "ss-v2ray-plugin"),
+    ),
+    ("gost-plugin", "gost-plugin", cfg!(feature = "gost-plugin")),
+    ("shadow-tls", "shadow-tls", cfg!(feature = "shadow-tls")),
+    ("restls", "restls", cfg!(feature = "restls")),
+    ("jls", "jls", cfg!(feature = "jls")),
+    ("kcptun", "kcptun", cfg!(feature = "kcptun")),
+    (
+        "ech-tls-tunnel",
+        "ech-tls-tunnel",
+        cfg!(feature = "ech-tls-tunnel"),
+    ),
+];
+
+/// Render a [`shadowsocks::config::ServerConfigError`] without any
+/// key-material detail. The upstream variants carry `base64::DecodeError`
+/// verbatim, whose message renders the offending byte in decimal plus its
+/// offset ("Invalid symbol 33, offset 22.") — a single byte of the key or
+/// iPSK per failure, republished on every dial error and in `-t` output.
+/// The cipher's expected key length is a property of the cipher, not the
+/// secret, so length verdicts keep their (content-free) numbers.
+pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError) -> String {
+    use shadowsocks::config::ServerConfigError as E;
+    match err {
+        E::InvalidKeyEncoding(method, _) => {
+            format!("invalid base64 key encoding for {method}")
+        }
+        E::InvalidUserKeyEncoding(method, _) => {
+            format!("invalid base64 iPSK encoding for {method}")
+        }
+        E::InvalidKeyLength(method, expected, found) => {
+            format!("invalid key length for {method}: expecting {expected} bytes, but found {found} bytes")
+        }
+        E::InvalidUserKeyLength(method, expected, found) => {
+            format!("invalid iPSK length for {method}: expecting {expected} bytes, but found {found} bytes")
+        }
+    }
+}
+
+/// The cargo feature a reserved built-in plugin name needs, when this build
+/// lacks it — `None` for unreserved names and for plugins that are compiled
+/// in. Drives `FEATURE_GATED_PLUGINS`, so a new reserved name needs only a
+/// table row. Config parsing uses this to keep a node whose plugin cannot be
+/// constructed bound to a dead placeholder (same contract as the
+/// compiled-out `trusttunnel` type) instead of dropping it and letting a
+/// `select` group or explicit reference slide that traffic to a sibling or
+/// DIRECT; liveness-checked groups still skip the dead entry.
+pub fn missing_plugin_feature(name: &str) -> Option<&'static str> {
+    FEATURE_GATED_PLUGINS
+        .iter()
+        .find(|(reserved, _, compiled)| *reserved == name && !compiled)
+        .map(|(_, feature, _)| *feature)
 }
 
 /// Parses `plugin-opts` (already serialized to SIP003 `key=value;...` form) for
@@ -765,6 +987,7 @@ pub fn is_builtin_sip003_plugin(name: &str) -> bool {
 ///
 /// Unknown keys are silently ignored to stay forward-compatible with the
 /// upstream Go reference.
+#[cfg(feature = "ss-obfs")]
 pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result<BuiltinObfs> {
     let opts = plugin_opts.unwrap_or("").trim();
     let mut mode: Option<String> = None;
@@ -830,6 +1053,22 @@ pub(crate) fn parse_obfs_opts(plugin_opts: Option<&str>, server: &str) -> Result
 /// client that writes inside the window keeps the coalesced header.
 const SS_HEADER_WINDOW: Duration = Duration::from_millis(200);
 
+/// Most of the caller's first payload that [`SsConn`] hands the crate to
+/// coalesce with the request header.
+///
+/// shadowsocks 1.24 writes `header ‖ payload` with one encrypted-write
+/// call, which seals at most one chunk (0x3FFF bytes for AEAD, 0xFFFF for
+/// AEAD-2022), and then reports the whole payload written
+/// (`relay/tcprelay/proxy_stream/client.rs:308-324`): release builds drop
+/// the tail of a longer first write without an error. Under this cap the
+/// coalesced chunk always fits, and the caller's next write carries the
+/// rest. The relay's first write (4 KiB) and the TUN sniff prefix (at most
+/// 8 KiB) fit under it, so they still leave in one chunk.
+const FIRST_PAYLOAD_MAX: usize = 8 * 1024;
+// The longest request header is a 255-byte domain: ATYP + length + name +
+// port. Its padding exists only on AEAD-2022, whose chunk is 0xFFFF.
+const _: () = assert!(FIRST_PAYLOAD_MAX + 1 + 1 + 255 + 2 <= 0x3FFF);
+
 /// Progress of the request header that `ProxyClientStream` defers to the
 /// first `poll_write`.
 enum HeaderState {
@@ -838,6 +1077,12 @@ enum HeaderState {
     /// [`SsConn`] stays `Unpin`; a connection that writes first never
     /// allocates it.
     Deferred(Option<Pin<Box<Sleep>>>),
+    /// The header and the first `len` payload bytes went to the crate in
+    /// one write that returned `Pending`. The crate keeps them in its own
+    /// buffer, finishes that buffer on the next call whatever it is handed,
+    /// and reports the length of what it is handed, so the retry must hand
+    /// it the same `len` bytes.
+    Coalescing(usize),
     /// Header-only write (`poll_write(&[])`) in flight. Under backpressure
     /// the crate keeps the encrypted header in its own `Connecting` buffer
     /// and the next call resumes it.
@@ -857,16 +1102,24 @@ enum HeaderState {
 /// (`vless/conn.rs` `poll_flush_deferred_header`) and Snell v6
 /// (`snell/v6.rs` `poll_send_request`) adapters, the deferred header is
 /// flushed from `poll_read`, which the relay polls from the start.
-struct SsConn<T> {
-    inner: ProxyClientStream<T>,
+struct SsConn<S> {
+    inner: S,
     header: HeaderState,
+    /// Whether the first payload rides in the header's write. Not with the
+    /// `none` cipher: the crate hands `header ‖ payload` to the transport
+    /// in a single `poll_write` and reports it all written however little
+    /// the transport took, and a framing transport (v2ray-plugin's 8 KiB
+    /// Mux.Cool frames) takes less than a large first payload. The header
+    /// alone is short enough for any transport to take whole.
+    coalesce: bool,
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
-    fn new(inner: ProxyClientStream<T>) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
+    fn new(inner: S, method: CipherKind) -> Self {
         Self {
             inner,
             header: HeaderState::Deferred(None),
+            coalesce: method != CipherKind::NONE,
         }
     }
 
@@ -890,13 +1143,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
                     ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
                     self.header = HeaderState::Done;
                 }
-                HeaderState::Deferred(_) | HeaderState::Done => return Poll::Ready(Ok(())),
+                HeaderState::Deferred(_) | HeaderState::Coalescing(_) | HeaderState::Done => {
+                    return Poll::Ready(Ok(()));
+                }
             }
         }
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -905,7 +1160,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
         let this = &mut *self;
         loop {
             match &mut this.header {
-                HeaderState::Done => break,
+                HeaderState::Coalescing(_) | HeaderState::Done => break,
                 HeaderState::Deferred(timer) => {
                     let timer =
                         timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(SS_HEADER_WINDOW)));
@@ -932,7 +1187,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -940,18 +1195,25 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
         if let HeaderState::Deferred(_) = this.header {
-            if !buf.is_empty() {
+            this.header = if buf.is_empty() || !this.coalesce {
+                // An explicit empty write asks for the header now, and
+                // without coalescing the payload follows the header.
+                HeaderState::Writing
+            } else {
                 // First payload: the crate coalesces the header with it.
                 // Leave `Deferred` before the call, because the crate commits
                 // the header to this write even when it returns `Pending`.
                 // A timer-driven empty write after that would complete the
                 // crate's buffered `header ‖ buf` and report 0, and the
                 // caller's retry would send `buf` a second time.
-                this.header = HeaderState::Done;
-                return Pin::new(&mut this.inner).poll_write(cx, buf);
-            }
-            // An explicit empty write asks for the header now.
-            this.header = HeaderState::Writing;
+                HeaderState::Coalescing(buf.len().min(FIRST_PAYLOAD_MAX))
+            };
+        }
+        if let HeaderState::Coalescing(len) = this.header {
+            // A retry after `Pending` repeats the same bytes, maybe more.
+            let res = ready!(Pin::new(&mut this.inner).poll_write(cx, &buf[..len.min(buf.len())]));
+            this.header = HeaderState::Done;
+            return Poll::Ready(res);
         }
         // Finish a header-only write first: until it completes the crate
         // ignores `buf` and would report it written.
@@ -989,7 +1251,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<T> {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<S> {}
 
 /// Per-association SIP022 client session for AEAD-2022 UDP (§3.2.2).
 ///
@@ -1360,6 +1622,103 @@ impl ProxyPacketConn for SsPacketConn {
             SsUdpIo::Chained { conn, .. } => conn.close(),
         }
     }
+
+    /// Only the raw-UDP arm is poll-capable: `ProxySocket`'s
+    /// encrypt+`poll_send` and `poll_recv`+decrypt each complete inside
+    /// one nonblocking call when the kernel socket is ready. The chained
+    /// arm's front conn is async-only — its `PacketConnSocket` bridge
+    /// stays.
+    fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
+        if matches!(&self.io, SsUdpIo::Raw(_)) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl PollPacketConn for SsPacketConn {
+    /// The poll counterpart of `read_packet`'s Raw arm — identical
+    /// drop-and-continue rules (per-datagram decrypt failures, §3.2.4
+    /// foreign-session or replayed replies via `accept_reply`, and
+    /// domain-typed sources are skipped, never surfaced); the loop just
+    /// runs inline instead of in an async block.
+    fn poll_read_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<(usize, SocketAddr)>> {
+        use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
+        let SsUdpIo::Raw(socket) = &self.io else {
+            return Poll::Ready(Err(MeowError::Proxy(
+                "ss udp: poll read on a chained association".into(),
+            )));
+        };
+        loop {
+            let mut rb = ReadBuf::new(buf);
+            let (n, addr, _raw_len, control) = match socket.poll_recv_with_ctrl(cx, &mut rb) {
+                Poll::Ready(Ok(v)) => v,
+                Poll::Ready(Err(
+                    e @ (ProxySocketError::ProtocolError(_)
+                    | ProxySocketError::ProtocolErrorWithPeer(..)),
+                )) => {
+                    debug!("ss udp: dropped malformed reply datagram: {e}");
+                    continue;
+                }
+                Poll::Ready(Err(e)) => {
+                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))))
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            if let Some(c) = &control {
+                if !self.session.accept_reply(c) {
+                    continue;
+                }
+            }
+            let Address::SocketAddress(sa) = addr else {
+                continue;
+            };
+            return Poll::Ready(Ok((n, sa)));
+        }
+    }
+
+    /// The poll counterpart of `write_packet`'s Raw arm: the bound
+    /// `write_target` override and the per-packet `send_control` mint are
+    /// the same bookkeeping — a `Pending` burns one packet ID, which the
+    /// server's replay window tolerates as a gap.
+    fn poll_write_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+        addr: &SocketAddr,
+    ) -> Poll<Result<usize>> {
+        let SsUdpIo::Raw(socket) = &self.io else {
+            return Poll::Ready(Err(MeowError::Proxy(
+                "ss udp: poll write on a chained association".into(),
+            )));
+        };
+        let arg_target;
+        let target = match &self.write_target {
+            Some(t) => t,
+            None => {
+                arg_target = Address::SocketAddress(*addr);
+                &arg_target
+            }
+        };
+        let Some(control) = self.session.send_control() else {
+            return Poll::Ready(Err(MeowError::Proxy(
+                "ss udp: client packet-ID space exhausted".into(),
+            )));
+        };
+        match socket.poll_send_with_ctrl(target, &control, buf, cx) {
+            // `poll_send_with_ctrl` yields `payload.len()` on a full
+            // send, `WriteZero` on a short one — propagate it verbatim.
+            Poll::Ready(res) => {
+                Poll::Ready(res.map_err(|e| MeowError::Proxy(format!("ss udp send: {e}"))))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 /// The shadowsocks crate asserts `domain.len() <= u8::MAX` when serializing
@@ -1442,6 +1801,21 @@ impl ProxyAdapter for ShadowsocksAdapter {
         }
     }
 
+    /// kcptun's KCP datagrams carry every flow, TCP included; a mux session
+    /// carries UDP over its TCP stream; otherwise UDP goes as the plain SS
+    /// association, the way `dial_udp` reaches the server.
+    fn dialer_hop_network(&self, flow: Network) -> Network {
+        #[cfg(feature = "kcptun")]
+        if matches!(self.core.plugin, PluginKind::Kcptun(_)) {
+            return Network::Udp;
+        }
+        #[cfg(feature = "mux")]
+        if self.mux.as_ref().is_some_and(|mux| mux.supports_udp()) {
+            return Network::Tcp;
+        }
+        flow
+    }
+
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let addr = parse_address(metadata)?;
         debug!("SS connecting to {} via {}", addr, self.addr_str);
@@ -1452,9 +1826,35 @@ impl ProxyAdapter for ShadowsocksAdapter {
             return Ok(Box::new(conn));
         }
 
-        self.core
-            .dial_tcp_stream(addr, metadata.is_internal())
-            .await
+        let internal = metadata.is_internal();
+        let conn = self.core.dial_tcp_stream(addr.clone(), internal).await?;
+        #[cfg(feature = "ss-obfs")]
+        if matches!(self.core.plugin, PluginKind::Obfs(BuiltinObfs::Http { .. })) {
+            let core = Arc::clone(&self.core);
+            // The redial fires later, from `FirstFlight`'s poll_read /
+            // poll_write on the relay copy task — long after this dial's
+            // `dialer_opts_scope` unwound. Capture the resolved opts now
+            // so the deferred re-dial keeps this node's
+            // routing-mark/interface-name/tfo/mptcp (issue #974).
+            let dialer_opts = meow_common::dialer_opts();
+            let redial: crate::first_flight::Redial = Arc::new(move || {
+                let core = Arc::clone(&core);
+                let addr = addr.clone();
+                let dialer_opts = dialer_opts.clone();
+                Box::pin(async move {
+                    meow_common::dialer_opts_scope(dialer_opts, async move {
+                        core.dial_tcp_stream(addr, internal)
+                            .await
+                            .map_err(|e| e.into_io_error("ss obfs redial"))
+                    })
+                    .await
+                })
+            });
+            return Ok(Box::new(crate::first_flight::FirstFlight::new(
+                conn, redial,
+            )));
+        }
+        Ok(conn)
     }
 
     /// Run the SS handshake over an existing stream (relay chain).
@@ -1641,12 +2041,8 @@ impl ProxyAdapter for ShadowsocksAdapter {
         let mut connected = None;
         let mut last_err: Option<MeowError> = None;
         for remote in candidates {
-            let bind_addr: SocketAddr = if remote.is_ipv4() {
-                "0.0.0.0:0".parse().expect("static")
-            } else {
-                "[::]:0".parse().expect("static")
-            };
-            let udp = match meow_common::bind_udp(bind_addr).await {
+            let remote = meow_common::canonical_socket_addr(remote);
+            let udp = match meow_common::bind_udp_for_peer(remote.ip()).await {
                 Ok(udp) => udp,
                 Err(e) => {
                     last_err = MeowError::prefer_errno(
@@ -1673,6 +2069,12 @@ impl ProxyAdapter for ShadowsocksAdapter {
             return Err(last_err
                 .unwrap_or_else(|| MeowError::Proxy("ss udp connect: no candidates".into())));
         };
+        // This association can end up carrying a chained QUIC transport
+        // (hy2/trusttunnel-h3 `dialer-proxy` dials a front's `dial_udp`):
+        // give its kernel receive queue the same headroom the QUIC raw
+        // path gets — a full 208 KiB default drops datagrams the
+        // transport then sees as loss.
+        meow_common::enlarge_udp_recv_buffer(&udp);
         let socket = ProxySocket::<TokioUdpDatagram>::from_socket(
             UdpSocketType::Client,
             Arc::clone(&self.core.context),
@@ -1707,6 +2109,17 @@ impl ProxyAdapter for ShadowsocksAdapter {
 
     fn health(&self) -> &ProxyHealth {
         &self.health
+    }
+
+    /// Only shadow-tls's cover handshake consumes the node's
+    /// `client-fingerprint` (issue #974); the other plugins shape or skip
+    /// the ClientHello their own way.
+    fn client_fingerprint(&self) -> Option<&str> {
+        match &self.core.plugin {
+            #[cfg(feature = "shadow-tls")]
+            PluginKind::ShadowTls(_, tls) => tls.fingerprint(),
+            _ => None,
+        }
     }
 }
 
@@ -1783,6 +2196,156 @@ mod tests {
     use super::*;
     use meow_common::atomic::Uint;
     use std::sync::Mutex;
+
+    #[test]
+    fn builtin_plugin_names_never_reach_the_external_spawn_path() {
+        // Every name `is_builtin_sip003_plugin` lists must be either
+        // constructible in-process or rejected with the "not compiled"
+        // Config error — never handed to the external `Plugin::start`
+        // spawn path, whatever the feature set.
+        for (name, opts) in [
+            ("obfs", "mode=http"),
+            ("simple-obfs", "mode=http"),
+            ("v2ray-plugin", "mode=websocket"),
+            (
+                "gost-plugin",
+                "mode=websocket;host=cdn.example.com;mux=false",
+            ),
+            ("shadow-tls", "host=cover.example.com;version=3"),
+            (
+                "restls",
+                "host=cover.example.com;password=pw;version-hint=tls13",
+            ),
+            ("jls", "host=cover.example.com;username=u;password=pw"),
+            ("kcptun", "key=k"),
+            (
+                "ech-tls-tunnel",
+                "mode=client;sni=cover.example.com;path=/ws;ech_config=AAAA",
+            ),
+        ] {
+            assert!(
+                is_builtin_sip003_plugin(name),
+                "is_builtin_sip003_plugin must list {name}"
+            );
+            let disabled_feature = missing_plugin_feature(name);
+            match ShadowsocksAdapter::new(
+                "inv",
+                "127.0.0.1",
+                1,
+                "p",
+                "aes-128-gcm",
+                false,
+                Some(name),
+                Some(opts),
+                None,
+                std::sync::Arc::new(crate::dialer::DirectDialer),
+            ) {
+                Ok(_) => assert!(
+                    disabled_feature.is_none(),
+                    "disabled {name} unexpectedly constructed"
+                ),
+                Err(MeowError::Config(message)) if disabled_feature.is_some() => {
+                    // The plugin name and the feature re-enabling it differ
+                    // for the split-out pair (`obfs` → `ss-obfs`, …), so
+                    // assert on the table's verdict rather than the name.
+                    assert_eq!(
+                        message,
+                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {}`", disabled_feature.unwrap())
+                    );
+                }
+                Err(other) => panic!("{name}: unexpected error: {other}"),
+            }
+        }
+    }
+
+    /// `obfs-local` is the SIP003 binary name, not a built-in spelling —
+    /// with `ss-obfs` compiled out it must hard-error naming the feature
+    /// (like the built-in spellings) rather than spawn a subprocess for a
+    /// transport the build deliberately dropped; compiled in, it keeps its
+    /// external-spawn semantics and never reports the missing-feature
+    /// error.
+    #[cfg(feature = "ss-obfs")]
+    #[tokio::test]
+    async fn obfs_local_keeps_external_spawn_when_obfs_compiled_in() {
+        assert_eq!(missing_plugin_feature("obfs-local"), None);
+        // `obfs-local` stays off the built-in list, so the provider gate
+        // and the dry-run spawn suppressor keep treating it as external.
+        assert!(!is_builtin_sip003_plugin("obfs-local"));
+        // Adapter construction reaches the spawn path (the binary need not
+        // exist): the error is the spawn failure, never "not compiled".
+        match ShadowsocksAdapter::new(
+            "s",
+            "127.0.0.1",
+            8388,
+            "p",
+            "aes-128-gcm",
+            false,
+            Some("obfs-local"),
+            Some("obfs=http"),
+            None,
+            std::sync::Arc::new(crate::dialer::DirectDialer),
+        ) {
+            Ok(_) => {}
+            Err(e) => {
+                assert!(
+                    !e.to_string().contains("not compiled into this build"),
+                    "compiled-in build must not report the feature error: {e}"
+                );
+            }
+        }
+    }
+
+    /// A build without `ss-obfs`/`ss-v2ray-plugin` answers every obfs
+    /// spelling — `obfs`, `simple-obfs`, and the SIP003 `obfs-local`
+    /// binary name — plus `v2ray-plugin` with the feature-named "not
+    /// compiled" Config error, never a silent plain-SS dial, an
+    /// "unknown plugin" spawn, or a dead bound node.
+    #[cfg(all(not(feature = "ss-obfs"), not(feature = "ss-v2ray-plugin")))]
+    #[test]
+    fn disabled_obfs_and_v2ray_plugin_error_naming_the_feature() {
+        for (name, feature) in [
+            ("obfs", "ss-obfs"),
+            ("simple-obfs", "ss-obfs"),
+            ("obfs-local", "ss-obfs"),
+            ("v2ray-plugin", "ss-v2ray-plugin"),
+        ] {
+            match ShadowsocksAdapter::new(
+                "s",
+                "127.0.0.1",
+                8388,
+                "p",
+                "aes-128-gcm",
+                false,
+                Some(name),
+                Some("mode=http"),
+                None,
+                std::sync::Arc::new(crate::dialer::DirectDialer),
+            ) {
+                Err(MeowError::Config(message)) => {
+                    assert_eq!(
+                        message,
+                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`")
+                    );
+                }
+                Ok(_) => panic!("{name} must not construct without {feature}"),
+                Err(other) => panic!("{name}: wrong error class: {other}"),
+            }
+        }
+        // A plugin-less node still builds normally.
+        ShadowsocksAdapter::new(
+            "s",
+            "127.0.0.1",
+            8388,
+            "p",
+            "aes-128-gcm",
+            false,
+            None,
+            None,
+            None,
+            std::sync::Arc::new(crate::dialer::DirectDialer),
+        )
+        .expect("plugin-less ss node must build under plain `ss`");
+    }
 
     #[test]
     fn sip003u_mode_extraction() {
@@ -2469,25 +3032,33 @@ mod tests {
     /// error there).
     #[tokio::test]
     async fn builtin_tcp_plugins_refuse_udp() {
-        for (plugin, opts, tag) in [
+        // Typed slice: every entry is feature-gated, so an `ss`-only build
+        // leaves the table empty (the loop is then a vacuous pass).
+        let cases: &[(&str, &str, &str)] = &[
+            #[cfg(feature = "ss-v2ray-plugin")]
             ("v2ray-plugin", "host=cdn.example.com", "v2ray-plugin"),
+            #[cfg(feature = "gost-plugin")]
             (
                 "gost-plugin",
                 "mode=websocket;mux=false;host=cdn.example.com",
                 "gost-plugin",
             ),
+            #[cfg(feature = "shadow-tls")]
             (
                 "shadow-tls",
                 "host=cover.example.com;password=p;version=2",
                 "shadow-tls",
             ),
+            #[cfg(feature = "restls")]
             (
                 "restls",
                 "host=cover.example.com;password=p;version-hint=tls13",
                 "restls",
             ),
+            #[cfg(feature = "jls")]
             ("jls", "host=cover.example.com;username=u;password=p", "jls"),
-        ] {
+        ];
+        for (plugin, opts, tag) in cases {
             let adapter = ShadowsocksAdapter::new(
                 "ss-test",
                 "127.0.0.1",
@@ -2520,6 +3091,7 @@ mod tests {
     /// a built-in transport that owns its TCP dial (shadow-tls) must fail
     /// loudly on `connect_over` rather than send unwrapped SS traffic
     /// through the front hop.
+    #[cfg(feature = "shadow-tls")]
     #[tokio::test]
     async fn shadow_tls_refuses_relay_supplied_stream() {
         let adapter = ShadowsocksAdapter::new(
@@ -2698,6 +3270,7 @@ mod tests {
         assert!(!is_builtin_obfs_plugin(""));
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_http_yaml_keys() {
         // YAML map form serializes to `mode=http;host=foo`.
@@ -2708,6 +3281,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_tls_yaml_keys() {
         let got = parse_obfs_opts(Some("mode=tls;host=gateway.icloud.com"), "1.2.3.4").unwrap();
@@ -2717,6 +3291,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_sip003_alias_keys() {
         // Native SIP003 keys (`obfs`/`obfs-host`).
@@ -2727,6 +3302,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_rejects_ctl_host() {
         // `host` lands verbatim in the emitted `Host:` header (http) or SNI
@@ -2749,6 +3325,7 @@ mod tests {
         assert!(parse_obfs_opts(Some(&at_limit), "1.2.3.4").is_ok());
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_mode_is_case_insensitive() {
         let http = parse_obfs_opts(Some("mode=HTTP;host=foo"), "1.2.3.4").unwrap();
@@ -2759,6 +3336,7 @@ mod tests {
         assert!(matches!(mixed, BuiltinObfs::Tls { .. }));
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_extra_whitespace() {
         // Tolerate whitespace around `;` and `=`, similar to the Go reference.
@@ -2769,6 +3347,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_unknown_keys_ignored() {
         // Forward-compat: unknown keys must be silently dropped.
@@ -2783,6 +3362,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_missing_host_falls_back_to_server() {
         let got = parse_obfs_opts(Some("mode=http"), "ss.example.org").unwrap();
@@ -2792,6 +3372,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_empty_host_falls_back_to_server() {
         let got = parse_obfs_opts(Some("mode=tls;host="), "ss.example.org").unwrap();
@@ -2801,6 +3382,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_missing_mode_errors() {
         let err = parse_obfs_opts(Some("host=bing.com"), "1.2.3.4").unwrap_err();
@@ -2813,6 +3395,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_empty_opts_errors() {
         // Empty / missing opts is also "no mode" — must error.
@@ -2821,6 +3404,7 @@ mod tests {
         assert!(parse_obfs_opts(Some("   "), "1.2.3.4").is_err());
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_invalid_mode_errors() {
         let err = parse_obfs_opts(Some("mode=quic;host=foo"), "1.2.3.4").unwrap_err();
@@ -2836,6 +3420,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ss-obfs")]
     #[test]
     fn test_parse_obfs_opts_yaml_overrides_sip003_when_both_present() {
         // If both `mode=` and `obfs=` are passed (unusual but legal), the last
@@ -2912,6 +3497,7 @@ mod ss_conn_tests {
     const AEAD: Cipher = ("aes-128-gcm", "server-first-test");
     /// 16-byte iPSK ("1234567890123456"), base64.
     const AEAD_2022: Cipher = ("2022-blake3-aes-128-gcm", "MTIzNDU2Nzg5MDEyMzQ1Ng==");
+    const NONE: Cipher = ("none", "unused");
     const BANNER: &[u8] = b"220 smtp.test ESMTP ready\r\n";
     /// Virtual-time bound for an exchange: without a header the client
     /// waits forever, and the paused clock jumps straight to this.
@@ -2981,7 +3567,7 @@ mod ss_conn_tests {
     }
 
     struct Pair {
-        client: SsConn<Recorder>,
+        client: SsConn<ProxyClientStream<Recorder>>,
         writes: Arc<Mutex<Vec<usize>>>,
         server: ProxyServerStream<DuplexStream>,
     }
@@ -2995,12 +3581,16 @@ mod ss_conn_tests {
             inner: c,
             writes: Arc::clone(&writes),
         };
-        let client = SsConn::new(ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local),
-            transport,
-            &server_config(cipher),
-            target(),
-        ));
+        let cfg = server_config(cipher);
+        let client = SsConn::new(
+            ProxyClientStream::from_stream(
+                Context::new_shared(ServerType::Local),
+                transport,
+                &cfg,
+                target(),
+            ),
+            cfg.method(),
+        );
         Pair {
             client,
             writes,
@@ -3245,6 +3835,87 @@ mod ss_conn_tests {
             .unwrap();
         assert_eq!(addr, target());
         assert_eq!(&got, b"payload");
+    }
+
+    /// A first write longer than one chunk (0x3FFF bytes for AEAD, 0xFFFF
+    /// for AEAD-2022) arrives whole. Over the small pipe the write also
+    /// returns `Pending` and the caller retries it with its whole buffer,
+    /// and with `none` the pipe takes less than `header ‖ payload` at once.
+    /// Returns the transport's recorded writes.
+    async fn large_first_write(cipher: Cipher) -> Vec<usize> {
+        let Pair {
+            mut client,
+            writes,
+            mut server,
+        } = pair(cipher, 4 * 1024);
+        let data: Vec<u8> = (0..96 * 1024).map(|i| (i % 251) as u8).collect();
+        let len = data.len();
+        let srv = tokio::spawn(async move {
+            assert_eq!(server.handshake().await?, target());
+            let mut got = vec![0u8; len];
+            server.read_exact(&mut got).await?;
+            io::Result::Ok(got)
+        });
+        client.write_all(&data).await.unwrap();
+        client.flush().await.unwrap();
+        let got = timeout(DEADLINE, srv)
+            .await
+            .expect("part of the first write never arrived")
+            .unwrap()
+            .unwrap();
+        assert!(got == data, "the first write arrived corrupted");
+        recorded(&writes)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_first_write_arrives_whole_aead() {
+        large_first_write(AEAD).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_first_write_arrives_whole_aead_2022() {
+        large_first_write(AEAD_2022).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_first_write_arrives_whole_none() {
+        let writes = large_first_write(NONE).await;
+        // ATYP + length + "smtp.test" + port.
+        assert_eq!(writes[0], 1 + 1 + 9 + 2, "the header must leave alone");
+    }
+
+    /// A first write that returned `Pending` and is retried with a longer
+    /// buffer reports only the bytes that went to the crate with the
+    /// header; the crate itself would report the longer buffer written.
+    #[tokio::test(start_paused = true)]
+    async fn pending_first_write_retried_longer_reports_committed_bytes() {
+        // 16 bytes cannot hold even the AEAD salt plus the length chunk.
+        let Pair {
+            mut client,
+            mut server,
+            ..
+        } = pair(AEAD, 16);
+        let data: Vec<u8> = (0..200u8).collect();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut client)
+            .poll_write(&mut cx, &data[..100])
+            .is_pending());
+
+        let srv = tokio::spawn(async move {
+            assert_eq!(server.handshake().await?, target());
+            let mut got = vec![0u8; 200];
+            server.read_exact(&mut got).await?;
+            io::Result::Ok(got)
+        });
+        assert_eq!(client.write(&data).await.unwrap(), 100);
+        client.write_all(&data[100..]).await.unwrap();
+        client.flush().await.unwrap();
+        let got = timeout(DEADLINE, srv)
+            .await
+            .expect("part of the first write never arrived")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, data);
     }
 
     /// A caller that closes without writing sends no header, as before, and

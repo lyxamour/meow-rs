@@ -17,7 +17,7 @@
 
 ### 前置要求
 
-- Rust 1.89+ (通过 `rustup` 安装)
+- Rust 1.91+ (通过 `rustup` 安装)
 - Git
 - (可选) GitHub CLI (`gh`) 用于 PR 管理
 
@@ -262,7 +262,7 @@ cargo test --lib --bin meow \
   --test trojan_integration --test vless_config_test --test vless_integration \
   --test v2ray_plugin_integration --test pre_resolve_test \
   --test tls_test --test boring_tls_test --test ws_test \
-  --test crate_invariants_test
+  --test crate_invariants_test --test yaml_backend_test
 
 echo "✅ 所有检查通过！"
 ```

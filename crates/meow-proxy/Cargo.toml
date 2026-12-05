@@ -9,8 +9,29 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun"]
-ss = ["dep:shadowsocks", "meow-transport/simple-obfs", "meow-transport/shadow-tls", "meow-transport/restls", "meow-transport/jls"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin"]
+# The embedded public-suffix list (`psl`) behind load-balance
+# `consistent-hashing`'s eTLD+1 key — about 500 KB of lookup tables, so it
+# is in the app `full` profile and kept out of `minimal` (ADR-0007
+# binary-size caps), where the key falls back to the last two labels.
+public-suffix = ["dep:psl"]
+ss = ["dep:shadowsocks"]
+# Built-in SIP003 plugin transports on the `ss` adapter — each an opt-in
+# feature implying `ss`; all are re-bundled into `default`/`full` so
+# release binaries are unchanged, while `minimal` carries `ss-obfs` only
+# (ADR-0007 binary-size caps). A `plugin:` line naming a compiled-out
+# built-in fails at parse with a "not compiled" error naming the feature
+# (`obfs`/`simple-obfs` → `ss-obfs`, `v2ray-plugin` → `ss-v2ray-plugin`);
+# the SIP003 name `obfs-local` errors the same way without `ss-obfs` but
+# keeps its external-subprocess spawn wherever the feature is compiled
+# in. `gost-plugin` also pulls `mux` because its `mux:` option defaults
+# to true.
+ss-obfs = ["ss", "meow-transport/simple-obfs"]
+ss-v2ray-plugin = ["ss"]
+shadow-tls = ["ss", "meow-transport/shadow-tls"]
+restls = ["ss", "meow-transport/restls"]
+jls = ["ss", "meow-transport/jls"]
+gost-plugin = ["ss", "mux"]
 trojan = []
 vless = []
 vmess = ["dep:md-5", "dep:hmac", "dep:aes", "dep:boring", "dep:crc32fast"]
@@ -41,7 +62,9 @@ snell = ["dep:argon2", "dep:boring", "dep:blake2", "meow-transport/simple-obfs"]
 anytls = ["dep:meow-anytls"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
-hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:webpki-root-certs", "dep:tokio-util"]
+# `meow-transport/datagram` provides `SocketIo` — the injected
+# `dialer-proxy` UDP endpoint the QUIC driver can run on.
+hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -52,7 +75,8 @@ trusttunnel-h3 = [
     "trusttunnel",
     "dep:quiche",
     "dep:boring",
-    "dep:webpki-root-certs",
+    "meow-transport/tls",
+    "meow-transport/datagram",
 ]
 # sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
 # tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
@@ -68,6 +92,21 @@ ech-tls-tunnel = ["ss"]
 # `full` bundle; excluded from `minimal` (ADR-0007 — the cipher suite,
 # reed-solomon and snappy deps are only reachable via `plugin: kcptun`).
 kcptun = ["ss", "mux", "dep:tokio-util", "meow-transport/kcptun"]
+# WireGuard outbound (issue #899): the vendored, ring-free boringtun noise
+# module (`meow-wireguard`) encrypts packets for a smoltcp userspace TCP/IP
+# stack running on a dedicated actor thread. Opt-in — the app `full`
+# bundle is expected to enable it; keep it out of `minimal` (ADR-0007
+# binary-size caps). `meow-wireguard/wireguard-boring` moves the session
+# data-path AEAD onto the BoringSSL `boring` already in this crate's
+# graph — no new build surface — and is the ~5x faster path for the
+# per-packet ChaCha20-Poly1305.
+wireguard = [
+    "dep:meow-wireguard",
+    "meow-wireguard/wireguard-boring",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:ipnet",
+]
 
 [dependencies]
 meow-common = { workspace = true }
@@ -78,6 +117,15 @@ tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }
 h2 = { version = "0.4", optional = true }
 meow-anytls = { workspace = true, optional = true }
+# Vendored boringtun 0.7.1 noise module with ring replaced by RustCrypto
+# (`meow-wireguard`), and the smoltcp userspace stack it encrypts for —
+# both pulled in only by the `wireguard` feature.
+meow-wireguard = { workspace = true, optional = true }
+# Shared smoltcp/tokio plumbing the pump drives — same optional gate as
+# meow-wireguard above it.
+meow-wgstack = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true }
+ipnet = { workspace = true, optional = true }
 # quiche = QUIC + HTTP/3 for the hysteria2 outbound, on BoringSSL (shares the
 # `boring` crate's vendored copy). No rustls, no second crypto library.
 quiche = { workspace = true, optional = true }
@@ -85,8 +133,6 @@ quiche = { workspace = true, optional = true }
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.
 boring = { workspace = true, optional = true }
-# Mozilla CA roots for the hysteria2 quiche verify store (mirrors meow-transport).
-webpki-root-certs = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
@@ -117,7 +163,7 @@ ctr = { workspace = true, optional = true }
 # Pinned exactly: `psl` republishes the embedded public-suffix list on a
 # near-daily cadence, so a caret range would auto-resolve to releases only
 # hours old. Bump deliberately.
-psl = "=2.1.232"
+psl = { version = "=2.1.232", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -140,6 +186,11 @@ aes-gcm = { workspace = true }
 chacha20poly1305 = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `security-replay-attack-detect` builds the AEAD-v1 replay bloom filter
+# into test binaries (the workspace ships without it), so the
+# shadowsocks_fast #442 deferred-replay-check test can observe salt
+# registration. Test-only unification — release builds are unaffected.
+shadowsocks = { workspace = true, features = ["security-replay-attack-detect"] }
 # WebSocket accept side for the gost-plugin loopback transport tests.
 tokio-tungstenite = { workspace = true }
 

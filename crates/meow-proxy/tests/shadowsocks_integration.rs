@@ -28,6 +28,7 @@ fn ssserver_available() -> bool {
         .is_ok()
 }
 
+#[cfg(feature = "ss-obfs")]
 fn obfs_available() -> bool {
     std::process::Command::new("obfs-local")
         .stdout(Stdio::null())
@@ -41,6 +42,7 @@ fn obfs_available() -> bool {
             .is_ok()
 }
 
+#[cfg(feature = "ss-obfs")]
 fn obfs_server_available() -> bool {
     std::process::Command::new("obfs-server")
         .stdout(Stdio::null())
@@ -121,6 +123,7 @@ async fn start_ssserver_with_cipher(ss_port: u16, cipher: &str, key: &str) -> Ch
 }
 
 /// Start ssserver with an optional SIP003 plugin.
+#[cfg(feature = "ss-obfs")]
 async fn start_ssserver_with_plugin(ss_port: u16, plugin: &str, plugin_opts: &str) -> Child {
     start_ssserver_inner(
         ss_port,
@@ -421,6 +424,7 @@ async fn test_ss_udp_relay_2022() {
     }
 }
 
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_tcp_relay_with_obfs_plugin() {
     if !ssserver_available() {
@@ -514,6 +518,7 @@ async fn test_ss_tcp_relay_with_obfs_plugin() {
 /// `obfs-server` on the server side (still external, since simple-obfs has no
 /// server-side native impl) and the in-process `HttpObfs` wrapper on the
 /// client side. Verifies wire compatibility with the reference Go protocol.
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_tcp_relay_with_builtin_obfs_http() {
     if !ssserver_available() {
@@ -580,7 +585,77 @@ async fn test_ss_tcp_relay_with_builtin_obfs_http() {
     );
 }
 
+/// Server-first target over the built-in obfs-http client: the client
+/// writes nothing, so the SS request header goes out on its own as the
+/// fake HTTP request body (the eager mihomo-style header sent at dial
+/// time), and the C `obfs-server` must accept that body-only-header
+/// request and relay the banner back. (`obfs-server` coalesces its
+/// response headers with the first banner bytes; the header-only response
+/// case is covered by the `HttpObfs` unit tests.)
+#[cfg(feature = "ss-obfs")]
+#[tokio::test]
+async fn test_ss_builtin_obfs_http_server_first_banner() {
+    if !ssserver_available() {
+        skip_or_fail("ssserver not found in PATH");
+        return;
+    }
+    if !obfs_server_available() {
+        skip_or_fail("obfs-server not found in PATH");
+        return;
+    }
+
+    const BANNER: &[u8] = b"220 server-first banner\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // Speak well after the dial: the SS header must not wait
+                // for client bytes.
+                sleep(Duration::from_millis(300)).await;
+                let _ = stream.write_all(BANNER).await;
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf).await;
+            });
+        }
+    });
+    let ss_port = free_port().await;
+    let _ssserver = start_ssserver_with_plugin(ss_port, "obfs-server", "obfs=http").await;
+
+    let adapter = ShadowsocksAdapter::new(
+        "test-ss-builtin-obfs-http-server-first",
+        "127.0.0.1",
+        ss_port,
+        SS_PASSWORD,
+        SS_CIPHER,
+        false,
+        Some("obfs"),
+        Some("mode=http;host=bing.com"),
+        None,
+        Arc::new(DirectDialer),
+    )
+    .expect("failed to create adapter with built-in obfs http");
+    let metadata = Metadata {
+        network: Network::Tcp,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        dst_port: banner_addr.port(),
+        ..Default::default()
+    };
+
+    let mut conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
+        .await
+        .expect("TCP dial timed out")
+        .expect("TCP dial failed");
+    let mut buf = vec![0u8; BANNER.len()];
+    timeout(TIMEOUT, conn.read_exact(&mut buf))
+        .await
+        .expect("banner read timed out")
+        .expect("banner read failed");
+    assert_eq!(&buf, BANNER, "server-first banner mismatch via obfs-http");
+}
+
 /// Same as above, but for `mode=tls` simple-obfs.
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_tcp_relay_with_builtin_obfs_tls() {
     if !ssserver_available() {
@@ -704,6 +779,7 @@ async fn test_ss_connect_over_runs_ss_handshake() {
 /// An external SIP003 plugin owns its own outbound connection — it cannot
 /// consume a relay-supplied stream. `connect_over` must fail loudly with
 /// `NotSupported` instead of silently dialing direct.
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_connect_over_external_plugin_not_supported() {
     if !obfs_available() {
@@ -751,6 +827,7 @@ async fn test_ss_connect_over_external_plugin_not_supported() {
 /// supplied stream in HTTP obfs before SS crypto — the server-side
 /// `obfs-server` unwraps it. Same wire path as the external plugin, but the
 /// stream ownership stays in-process so connect_over works.
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_connect_over_builtin_obfs_http() {
     if !ssserver_available() {
@@ -807,6 +884,7 @@ async fn test_ss_connect_over_builtin_obfs_http() {
 /// Same as above, but for `mode=tls` simple-obfs: the supplied stream must
 /// be wrapped in the fake-TLS record layer before SS crypto — `obfs-server`
 /// (server side, `obfs=tls`) unwraps it.
+#[cfg(feature = "ss-obfs")]
 #[tokio::test]
 async fn test_ss_connect_over_builtin_obfs_tls() {
     if !ssserver_available() {
@@ -986,4 +1064,75 @@ async fn test_ss_server_first_banner_without_client_bytes() {
 async fn test_ss_server_first_banner_without_client_bytes_2022() {
     // 16-byte base64 iPSK ("1234567890123456"), as in test_ss_udp_relay_2022.
     ss_server_first("2022-blake3-aes-128-gcm", "MTIzNDU2Nzg5MDEyMzQ1Ng==").await;
+}
+
+/// A first write longer than one chunk (0x3FFF bytes for AEAD, 0xFFFF for
+/// AEAD-2022) reaches the target whole through ssserver: shadowsocks 1.24
+/// seals one chunk of the coalesced `header ‖ payload` and reports all of it
+/// written. With `none` the header goes out alone first, which ssserver must
+/// accept.
+async fn ss_large_first_write(cipher: &str, key: &str) {
+    if !ssserver_available() {
+        skip_or_fail("ssserver not found in PATH");
+        return;
+    }
+
+    let (echo_addr, _echo_handle) = start_tcp_echo_server().await;
+    let ss_port = free_port().await;
+    let _ssserver = start_ssserver_with_cipher(ss_port, cipher, key).await;
+
+    let adapter = ShadowsocksAdapter::new(
+        "test-ss-large-first-write",
+        "127.0.0.1",
+        ss_port,
+        key,
+        cipher,
+        false,
+        None,
+        None,
+        None,
+        Arc::new(DirectDialer),
+    )
+    .unwrap();
+    let metadata = Metadata {
+        network: Network::Tcp,
+        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        dst_port: echo_addr.port(),
+        ..Default::default()
+    };
+    let conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
+        .await
+        .expect("TCP dial timed out")
+        .expect("TCP dial failed");
+
+    let payload: Vec<u8> = (0..96 * 1024).map(|i| (i % 251) as u8).collect();
+    let len = payload.len();
+    let (mut rd, mut wr) = tokio::io::split(conn);
+    let echo = tokio::spawn(async move {
+        let mut back = vec![0u8; len];
+        rd.read_exact(&mut back).await.map(|_| back)
+    });
+    wr.write_all(&payload).await.expect("first write failed");
+    wr.flush().await.expect("flush failed");
+    let back = timeout(TIMEOUT, echo)
+        .await
+        .unwrap_or_else(|_| panic!("echo through SS ({cipher}) lost part of the first write"))
+        .unwrap()
+        .expect("echo read failed");
+    assert!(back == payload, "echo through SS ({cipher}) corrupted");
+}
+
+#[tokio::test]
+async fn test_ss_large_first_write() {
+    ss_large_first_write(SS_CIPHER, SS_PASSWORD).await;
+}
+
+#[tokio::test]
+async fn test_ss_large_first_write_2022() {
+    ss_large_first_write("2022-blake3-aes-128-gcm", "MTIzNDU2Nzg5MDEyMzQ1Ng==").await;
+}
+
+#[tokio::test]
+async fn test_ss_large_first_write_none() {
+    ss_large_first_write("none", SS_PASSWORD).await;
 }

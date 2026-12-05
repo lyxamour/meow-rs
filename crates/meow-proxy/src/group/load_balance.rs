@@ -269,6 +269,10 @@ impl LoadBalanceGroup {
 /// so all of a registrable domain's hosts share one member), and anything
 /// else falls back to `dst_ip` (empty when neither exists — every such
 /// connection then lands on the same member, deterministic not random).
+///
+/// Without the `public-suffix` feature (the `minimal` profile) the eTLD+1
+/// is approximated by the last two labels, so every `*.co.uk` host shares
+/// one key: the mapping stays deterministic, only less evenly spread.
 fn get_key(metadata: &Metadata) -> String {
     if !metadata.host.is_empty() {
         if metadata.host.parse::<IpAddr>().is_ok() {
@@ -290,12 +294,30 @@ fn get_key(metadata: &Metadata) -> String {
         // leaves a port in `host` today.
         let lower = metadata.host.to_ascii_lowercase();
         if !lower.contains(':') {
-            if let Some(domain) = psl::domain_str(&lower) {
+            if let Some(domain) = registrable_domain(&lower) {
                 return domain.to_string();
             }
         }
     }
     metadata.dst_ip.map(|ip| ip.to_string()).unwrap_or_default()
+}
+
+#[cfg(feature = "public-suffix")]
+fn registrable_domain(host: &str) -> Option<&str> {
+    psl::domain_str(host)
+}
+
+/// The last two labels of `host` (a trailing dot trimmed, like psl), or
+/// `None` for a single label, which has no registrable domain.
+#[cfg(not(feature = "public-suffix"))]
+fn registrable_domain(host: &str) -> Option<&str> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let mut dots = host.rmatch_indices('.').map(|(i, _)| i);
+    let last = dots.next()?;
+    if last == 0 || last + 1 == host.len() {
+        return None;
+    }
+    Some(dots.next().map_or(host, |i| &host[i + 1..]))
 }
 
 /// FNV-1a 64-bit over the destination key. Upstream hashes with
@@ -419,6 +441,18 @@ impl Proxy for LoadBalanceGroup {
 
     fn alive_for_url(&self, url: &str) -> bool {
         self.health.alive() && self.any_member(|p| p.alive_for_url(url))
+    }
+
+    /// Mirror `support_udp`'s member-set resolution with the marker in
+    /// place of the capability bit: a chained member can never satisfy
+    /// `eligible(p, true)` — its own `support_udp` is `false` — so the
+    /// question the probe needs answered is whether a member the UDP
+    /// pick *would have considered* (alive for the group's test URL, the
+    /// same eligibility filter minus `support_udp`) is chained
+    /// non-transparent. `false` for a member set without one: the slide
+    /// is the safe failure side (issue #969).
+    fn is_dialer_proxy_non_transparent(&self) -> bool {
+        self.any_member(|p| self.eligible(p, false) && p.is_dialer_proxy_non_transparent())
     }
 
     fn last_delay(&self) -> u16 {
@@ -591,6 +625,7 @@ mod tests {
     #[test]
     fn get_key_domain_reduces_to_etld_plus_one() {
         // All hosts under one registrable domain share a member.
+        #[cfg(feature = "public-suffix")]
         assert_eq!(
             get_key(&meta_dst_host("a.b.example.co.uk")),
             "example.co.uk"
@@ -603,8 +638,12 @@ mod tests {
 
     #[test]
     fn get_key_falls_back_to_dst_ip_then_empty() {
-        // A host that IS a public suffix has no eTLD+1 → dst_ip.
+        // A host with no eTLD+1 → dst_ip: a public suffix under psl, a
+        // single label either way.
+        #[cfg(feature = "public-suffix")]
         let mut m = meta_dst_host("co.uk");
+        #[cfg(not(feature = "public-suffix"))]
+        let mut m = meta_dst_host("localhost");
         m.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
         assert_eq!(get_key(&m), "198.51.100.2");
         // No host → dst_ip; neither → "" (deterministic, not random).
@@ -629,6 +668,20 @@ mod tests {
         let mut m = meta_dst_host("example.com:443");
         m.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
         assert_eq!(get_key(&m), "203.0.113.9");
+    }
+
+    /// Without the public-suffix list the key is the last two labels.
+    #[cfg(not(feature = "public-suffix"))]
+    #[test]
+    fn get_key_without_psl_uses_last_two_labels() {
+        assert_eq!(get_key(&meta_dst_host("a.b.example.co.uk")), "co.uk");
+        assert_eq!(get_key(&meta_dst_host("example.com")), "example.com");
+        assert_eq!(get_key(&meta_dst_host("www.example.com.")), "example.com");
+        for host in ["localhost", "localhost.", ".com", "com."] {
+            let mut m = meta_dst_host(host);
+            m.dst_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)));
+            assert_eq!(get_key(&m), "198.51.100.3", "{host}");
+        }
     }
 
     // ─── A. Round-robin strategy ──────────────────────────────────────────────
@@ -971,6 +1024,57 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    /// Issue #969: a load-balance member set holding a
+    /// `dialer-proxy`-chained, UDP-incapable member must answer the pair
+    /// the match probe reads — `support_udp() == false` and
+    /// `is_dialer_proxy_non_transparent() == true` — so the scan stops on
+    /// the matched rule instead of sliding to a later target. The verdict
+    /// mirrors `support_udp`'s member-set resolution (`any_member` over
+    /// the alive-for-test-url candidates): whichever member the
+    /// destination key hashes onto, the chained member sat in the pick's
+    /// candidate space, so the chain the config pinned must not be
+    /// silently bypassed.
+    #[test]
+    fn load_balance_dst_keyed_chained_udp_incapable_fails_closed() {
+        let chained_inner = MockProxy::new_udp_unsupported("chained", AdapterType::Snell);
+        let chained_inner_ref = Arc::clone(&chained_inner);
+        let chained: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            chained_inner,
+            crate::dialer::DialerTarget::new(
+                "never-resolved",
+                &crate::dialer::ProxyRegistry::default(),
+            ),
+        ));
+        // A plain `udp: false` sibling — unchained, equally UDP-incapable.
+        let plain = MockProxy::new("plain");
+        let group = make_ch(vec![chained, plain]);
+
+        // The chained member fails UDP eligibility on its own, so the
+        // dst-keyed pick space is empty whichever member the key lands on
+        // — the probe reaches the marker check.
+        let meta = meta_dst_host("example.com");
+        assert!(group.select_udp(&meta).is_none());
+        assert!(!group.support_udp());
+        assert!(
+            group.is_dialer_proxy_non_transparent(),
+            "a live chained member in the pick's candidate space fails the group closed"
+        );
+
+        // A dead chained member is out of the candidate space — the
+        // verdict follows `eligible`'s liveness filter too.
+        chained_inner_ref.set_alive(false);
+        assert!(
+            !group.is_dialer_proxy_non_transparent(),
+            "a dead chained member cannot be bypassed — the slide stands"
+        );
+
+        // The unchained contrast: plain `udp: false` members answer
+        // `false` — mihomo's `continue` is preserved.
+        let plain_only = make_ch(vec![MockProxy::new("a"), MockProxy::new("b")]);
+        assert!(!plain_only.support_udp());
+        assert!(!plain_only.is_dialer_proxy_non_transparent());
     }
 
     #[tokio::test]

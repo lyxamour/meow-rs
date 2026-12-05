@@ -17,7 +17,8 @@
 //! * No dependency on any other workspace crate (`meow-common`, `meow-proxy`,
 //!   `meow-dns`, `meow-config`). This crate is a protocol-agnostic leaf.
 //! * No `anyhow::Error` in any public function signature — only [`TransportError`].
-//! * No server-side code (`accept`/`bind`/`listen`/`TcpListener`) in `src/`.
+//! * Socket ownership (`bind`/`listen`/`TcpListener`) stays out of `src/`; inbound
+//!   stream acceptors are allowed, but only over caller-supplied streams.
 //!   Test helpers in `tests/support/` are whitelisted.
 
 use std::any::Any;
@@ -41,7 +42,14 @@ pub mod tls;
 #[cfg(all(feature = "tls", feature = "reality"))]
 mod reality_hello;
 #[cfg(all(feature = "tls", feature = "reality"))]
+pub mod reality_mirror;
+#[cfg(all(feature = "tls", feature = "reality"))]
+pub mod reality_server;
+#[cfg(all(feature = "tls", feature = "reality"))]
 mod reality_tls;
+
+#[cfg(all(test, feature = "reality"))]
+mod test_alloc;
 
 #[cfg(feature = "ws")]
 pub mod ws;
@@ -92,6 +100,13 @@ pub mod jls;
 /// outbound (proxy-client) wrappers used by the SS / Snell adapters.
 #[cfg(feature = "simple-obfs")]
 pub mod simple_obfs;
+
+/// `SocketIo` — the connected-datagram endpoint abstraction shared by the
+/// QUIC/UDP transports: `kcptun`'s KCP stream and `meow-proxy`'s hysteria2 /
+/// trusttunnel-h3 QUIC drivers. Gated by the `datagram` feature (kcptun
+/// implies it) so the QUIC drivers need none of kcptun's crypto deps.
+#[cfg(feature = "datagram")]
+pub mod datagram;
 
 /// kcptun SS-plugin transport (issue #533): a kcp-go wire-compatible
 /// KCP-over-UDP stream plus the crypt/FEC/snappy packet layers.
@@ -161,8 +176,7 @@ pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
         #[cfg(feature = "reality")]
         {
             if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
-                reality.enable_raw_read_passthrough();
-                return true;
+                return reality.enable_raw_read_passthrough();
             }
         }
         if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {
@@ -176,8 +190,11 @@ pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
 
 /// Switch a TLS stream's writes, one-way, to the raw transport under it
 /// (XTLS-Vision DIRECT); shutdown then closes the transport without a
-/// TLS close_notify.  Call only after every TLS write has completed.
-/// `false` if the stream cannot switch or a TLS record is still pending.
+/// TLS close_notify.  `false` if the stream cannot switch (see
+/// [`supports_raw_passthrough`]) or the backend still holds a sealed write
+/// it cannot order before the raw bytes — BoringSSL refuses there, while
+/// the REALITY record layer always accepts: its pending ciphertext drains
+/// ahead of the first raw byte on every write path.
 pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
     #[cfg(feature = "tls")]
     {
@@ -185,8 +202,7 @@ pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
         #[cfg(feature = "reality")]
         {
             if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
-                reality.enable_raw_write_passthrough();
-                return true;
+                return reality.enable_raw_write_passthrough();
             }
         }
         if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {
@@ -206,6 +222,31 @@ pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
 pub trait Transport: Send + Sync {
     /// Wrap `inner` with this transport layer and return the upgraded stream.
     async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>>;
+
+    /// A multiplexing layer (gRPC, xhttp over HTTP/2) can open a new
+    /// logical stream on a connection an earlier [`Self::connect_shared`]
+    /// established, skipping the dial and every layer beneath it (TCP,
+    /// TLS/REALITY). `None`: nothing reusable — dial and connect as usual.
+    async fn reuse(&self) -> Option<Box<dyn Stream>> {
+        None
+    }
+
+    /// [`Self::connect`], and keep the connection it opens for
+    /// [`Self::reuse`]. Plain `connect` never shares: a caller whose stream
+    /// runs over a relay chain or another proxy, or a probe, uses that.
+    async fn connect_shared(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        self.connect(inner).await
+    }
+
+    /// Forget the connection kept for [`Self::reuse`].
+    fn reset(&self) {}
+
+    /// Concrete-type downcast for observational reads (e.g. the baked
+    /// uTLS fingerprint a `TlsLayer` carries, issue #974). Layers that do
+    /// not expose anything keep the default.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Crate-level `Result` alias.  Errors are always [`TransportError`].

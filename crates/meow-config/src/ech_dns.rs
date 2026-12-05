@@ -26,7 +26,7 @@ use base64::Engine;
 use hickory_proto::rr::rdata::svcb::SvcParamValue;
 use hickory_proto::rr::{RData, RecordType};
 use meow_dns::DnsClient;
-use serde_yaml::Value;
+use serde_json::Value;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::net::SocketAddrV6;
@@ -46,6 +46,13 @@ const DOH_FALLBACK_IPS: &[IpAddr] = &[
     IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
 ];
+
+/// Test-only counter of [`fetch_ech_from_dns`] calls — the tripwire that
+/// proves the config-mutation lane's candidate load performs no DNS I/O
+/// (asserted in `proxy_provider`'s tests).
+#[cfg(test)]
+pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Parse a resolv.conf-style nameserver token into a `SocketAddr` on port 53,
 /// honouring an optional IPv6 zone identifier (`fe80::1%en0`). Rust's
@@ -126,6 +133,8 @@ async fn system_nameservers() -> Vec<SocketAddr> {
 }
 
 pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    ECH_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nameservers = system_nameservers().await;
     let mut clients: Vec<Arc<DnsClient>> = nameservers
         .iter()
@@ -213,6 +222,15 @@ pub async fn preresolve_ech(
         return Ok(());
     }
     for proxy in proxies {
+        // REALITY never uses ECH, so its lookup would be wasted. A
+        // `type: dns` node owns no transport at all — every option key on
+        // it is ignored — so an `ech-opts:` there must not cost an HTTPS
+        // lookup either (issue #974 review).
+        if proxy.contains_key("reality-opts")
+            || proxy.get("type").and_then(|v| v.as_str()) == Some("dns")
+        {
+            continue;
+        }
         let proxy_name = proxy
             .get("name")
             .and_then(|v| v.as_str())
@@ -226,27 +244,23 @@ pub async fn preresolve_ech(
         let Some(ech_opts) = proxy.get_mut("ech-opts") else {
             continue;
         };
-        let Some(ech_map) = ech_opts.as_mapping_mut() else {
+        let Some(ech_map) = ech_opts.as_object_mut() else {
             continue;
         };
 
         let enabled = ech_map
-            .get(Value::String("enable".into()))
-            .and_then(serde_yaml::Value::as_bool)
+            .get("enable")
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         if !enabled {
             continue;
         }
-        if ech_map
-            .get(Value::String("config".into()))
-            .and_then(|v| v.as_str())
-            .is_some()
-        {
+        if ech_map.get("config").and_then(|v| v.as_str()).is_some() {
             continue;
         }
 
         let query_name = ech_map
-            .get(Value::String("query-server-name".into()))
+            .get("query-server-name")
             .and_then(|v| v.as_str())
             .map(String::from)
             .or(server);
@@ -265,7 +279,7 @@ pub async fn preresolve_ech(
                     len = bytes.len(),
                     "ech-opts: fetched ECH config from DNS HTTPS record"
                 );
-                ech_map.insert(Value::String("config".into()), Value::String(b64));
+                ech_map.insert("config".to_string(), Value::String(b64));
             }
             Err(e) => {
                 tracing::warn!(
@@ -280,6 +294,48 @@ pub async fn preresolve_ech(
     Ok(())
 }
 
+/// `Some(has_query_source)` when a proxy map declares `ech-opts.enable:
+/// true` without an inline `config:` — the shape [`preresolve_ech`] looks
+/// up in DNS, and the shape [`check_ech_defects`] defects on when nothing
+/// names a query target. `has_query_source` is `true` when
+/// `query-server-name:` or `server:` supplies one. `None` for every other
+/// map (`ech-opts:` absent, not a mapping, disabled, already inline,
+/// ignored because the proxy uses `reality-opts`, or a `type: dns` node —
+/// a dns leaf owns no transport, so an `ech-opts:` key on it is ignored
+/// like every other option, not a defect — issue #974 review).
+fn ech_dns_status(proxy: &HashMap<String, Value>) -> Option<bool> {
+    if proxy.contains_key("reality-opts")
+        || proxy.get("type").and_then(|v| v.as_str()) == Some("dns")
+    {
+        return None;
+    }
+    let ech_map = proxy.get("ech-opts")?.as_object()?;
+    let enabled = ech_map
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_config = ech_map.get("config").and_then(Value::as_str).is_some();
+    if !enabled || has_config {
+        return None;
+    }
+    Some(
+        ech_map
+            .get("query-server-name")
+            .and_then(Value::as_str)
+            .is_some()
+            || proxy.get("server").and_then(Value::as_str).is_some(),
+    )
+}
+
+/// `true` when any proxy map would make [`preresolve_ech`] issue a DNS
+/// lookup — `ech-opts.enable: true`, no inline `config:`, and a query
+/// source to ask. Lets a parse that ran only [`check_ech_defects`] (the
+/// config-mutation lane's no-network load) tell whether the deferred
+/// preresolve still has work to do.
+pub(crate) fn needs_ech_dns(proxies: &[HashMap<String, Value>]) -> bool {
+    proxies.iter().any(|p| ech_dns_status(p) == Some(true))
+}
+
 /// The pure-defect half of [`preresolve_ech`], with no network I/O:
 /// `ech-opts.enable: true` without `config:` and without any name to query
 /// (`query-server-name:` or `server:`) is a config defect that can never
@@ -289,45 +345,25 @@ pub async fn preresolve_ech(
 /// review); writers are expected to have preresolved before storing.
 pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Result<(), String> {
     for proxy in proxies {
+        let Some(has_query_source) = ech_dns_status(proxy) else {
+            continue;
+        };
+        if has_query_source {
+            continue;
+        }
         let proxy_name = proxy
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("<unnamed>")
             .to_string();
-        let server = proxy.get("server").and_then(|v| v.as_str());
-        let has_query_source = server.is_some()
-            || proxy
-                .get("ech-opts")
-                .and_then(|v| v.as_mapping())
-                .is_some_and(|m| {
-                    m.get(Value::String("query-server-name".into()))
-                        .and_then(|v| v.as_str())
-                        .is_some()
-                });
-        let enabled_without_config = proxy
-            .get("ech-opts")
-            .and_then(|v| v.as_mapping())
-            .is_some_and(|m| {
-                m.get(Value::String("enable".into()))
-                    .and_then(serde_yaml::Value::as_bool)
-                    .unwrap_or(false)
-                    && m.get(Value::String("config".into()))
-                        .and_then(|v| v.as_str())
-                        .is_none()
-            });
-        if !enabled_without_config {
-            continue;
+        let msg = format!(
+            "proxy '{proxy_name}': ech-opts.enable=true with no `config:`, no \
+             `query-server-name:`, and no `server:` to fall back on"
+        );
+        if strict {
+            return Err(msg);
         }
-        if !has_query_source {
-            let msg = format!(
-                "proxy '{proxy_name}': ech-opts.enable=true with no `config:`, no \
-                 `query-server-name:`, and no `server:` to fall back on"
-            );
-            if strict {
-                return Err(msg);
-            }
-            tracing::warn!(proxy = %proxy_name, "{msg}; skipping ECH");
-        }
+        tracing::warn!(proxy = %proxy_name, "{msg}; skipping ECH");
     }
     Ok(())
 }
@@ -335,6 +371,55 @@ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Re
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Issue #974 review: a `type: dns` node owns no transport — every
+    /// option key on it is ignored — so `ech-opts` there is neither a
+    /// defect nor worth an HTTPS lookup, even with a `server:` to query.
+    #[tokio::test]
+    async fn preresolve_and_defects_skip_dns_nodes() {
+        let _serial = crate::test_support::ech_dns_serial().lock().await;
+        ECH_LOOKUPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let bare: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "d",
+            "type": "dns",
+            "ech-opts": {"enable": true},
+        }))
+        .unwrap();
+        let with_server: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "d2",
+            "type": "dns",
+            "server": "ignored.example",
+            "ech-opts": {"enable": true, "query-server-name": "also.ignored"},
+        }))
+        .unwrap();
+        let mut proxies = vec![bare.clone(), with_server.clone()];
+
+        check_ech_defects(&proxies, true).expect("a dns node's ech-opts is ignored, not a defect");
+        assert!(!needs_ech_dns(&proxies));
+        preresolve_ech(&mut proxies, true).await.unwrap();
+        assert_eq!(ECH_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(proxies, vec![bare, with_server]);
+    }
+
+    #[tokio::test]
+    async fn preresolve_skips_reality_proxies() {
+        let _serial = crate::test_support::ech_dns_serial().lock().await;
+        ECH_LOOKUPS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let proxy: HashMap<String, Value> = serde_json::from_value(serde_json::json!({
+            "name": "r",
+            "server": "example.com",
+            "reality-opts": {"public-key": "k"},
+            "ech-opts": {"enable": true, "query-server-name": "example.com"},
+        }))
+        .unwrap();
+        let mut proxies = vec![proxy.clone()];
+
+        assert!(!needs_ech_dns(&proxies));
+        preresolve_ech(&mut proxies, true).await.unwrap();
+
+        assert_eq!(ECH_LOOKUPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(proxies, vec![proxy]);
+    }
 
     #[test]
     fn parses_ipv4_nameserver() {

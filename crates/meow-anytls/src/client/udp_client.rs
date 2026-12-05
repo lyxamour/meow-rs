@@ -16,6 +16,7 @@ use crate::util::{AnyTlsError, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
@@ -48,18 +49,20 @@ impl Client {
         );
 
         // Step 1: Create a stream to the magic address, flushing the initial
-        // request (isConnect + target address) before the SYNACK wait — a
-        // sing-box inbound reads the request before it SYNACKs, so sending it
-        // after the stream is returned deadlocks (meow-rs issue #535).
+        // request (isConnect + target address) in the open's first write —
+        // a sing-box inbound reads the request before it SYNACKs (meow-rs
+        // issue #535), but the open no longer waits for SYNACK, so that
+        // ordering can no longer deadlock; the eager write is now just a
+        // latency measure.
         let initial_request = encode_initial_request(target_addr)?;
         let magic_destination = (UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0);
-        let (stream, _session) = self
+        let pooled = self
             .create_proxy_stream_with_payload(magic_destination, Some(initial_request))
             .await?;
 
         tracing::debug!(
             "[UDP Client] Created stream {} for UDP over TCP",
-            stream.id()
+            pooled.id()
         );
 
         // Step 2: Create local UDP socket via the socket-protect helper so a
@@ -77,12 +80,13 @@ impl Client {
         tracing::debug!("[UDP Client] Local UDP socket bound to {}", bound_addr);
 
         // Step 3: Start bidirectional forwarding
-        let stream_clone = stream.clone();
+        let stream_clone = Arc::clone(pooled.stream());
 
         tokio::spawn(async move {
             if let Err(e) = udp_proxy_loop(local_udp, stream_clone).await {
                 tracing::error!("[UDP Client] Proxy loop error: {}", e);
             }
+            pooled.close().await;
         });
 
         tracing::debug!(
@@ -202,7 +206,7 @@ async fn stream_to_udp(
     last_peer: Arc<Mutex<Option<SocketAddr>>>,
 ) -> Result<()> {
     let stream_id = stream.id();
-    let reader = stream.reader();
+    let mut reader_guard = stream.read_guard().await;
 
     tracing::debug!(
         "[UDP Client] Stream → UDP task started for stream {}",
@@ -213,8 +217,6 @@ async fn stream_to_udp(
     // In a real implementation, the first packet might contain address info
     // For now, we'll just send to a fixed address or handle it differently
     loop {
-        let mut reader_guard = reader.lock().await;
-
         // Read one UDP packet (Length + Data format)
         let payload = match read_udp_packet(&mut reader_guard).await {
             Ok(data) => data,
@@ -227,8 +229,6 @@ async fn stream_to_udp(
                 return Err(e);
             }
         };
-
-        drop(reader_guard);
 
         if payload.is_empty() {
             tracing::debug!("[UDP Client] Empty packet, stream might be closed");
@@ -264,7 +264,7 @@ async fn stream_to_udp(
 /// Read one UDP packet from stream
 ///
 /// Format: | Length (2 bytes BE) | Payload |
-async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Vec<u8>> {
+async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     // Read 2-byte length (Big-Endian)
     let mut len_buf = [0u8; 2];
     reader

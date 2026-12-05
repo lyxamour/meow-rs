@@ -11,11 +11,12 @@
 //! - `Classical` — payload is a list of full Clash rule strings; each line
 //!   is parsed as a normal rule (adapter ignored).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
 use ipnet::IpNet;
-use meow_common::{Metadata, Rule, RuleMatchHelper};
+use meow_common::{Metadata, Rule, RuleMatchHelper, RuleType};
 use meow_trie::DomainTrie;
 use tracing::warn;
 
@@ -146,11 +147,15 @@ pub fn build_rule_set_checked(
     }
 }
 
-/// Return `true` if `bytes` starts with the MRS magic `"MRS!"`.
+/// Return `true` if `bytes` opens a recognised mrs container: the `"MRS!"`
+/// header, an upstream-format zstd frame, or a legacy zstd frame — the
+/// last routes to the mrs parser so it fails with the named
+/// `LegacyZstd` error rather than a format-mismatch.
 pub fn is_mrs_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 4
         && (bytes[..4] == crate::mrs_parser::MRS_MAGIC
-            || bytes[..4] == crate::mrs_parser::ZSTD_MAGIC)
+            || bytes[..4] == crate::mrs_parser::ZSTD_MAGIC
+            || crate::mrs_parser::legacy_zstd_version(bytes).is_some())
 }
 
 /// Parse an MRS binary payload and return the appropriate `RuleSet`.
@@ -180,9 +185,14 @@ pub fn build_rule_set_from_mrs_with_behavior(
     strict: bool,
 ) -> Result<Box<dyn RuleSet>, String> {
     use crate::mrs_parser::{
-        parse_header, stream_ipcidr_list, stream_string_list, UpstreamRuleSetReader,
-        TYPE_CLASSICAL, TYPE_DOMAIN, TYPE_IPCIDR, ZSTD_MAGIC,
+        legacy_zstd_version, parse_header, stream_ipcidr_list, stream_string_list, zstd_decoder,
+        MrsError, UpstreamRuleSetReader, TYPE_CLASSICAL, TYPE_DOMAIN, TYPE_IPCIDR, ZSTD_MAGIC,
     };
+    // A whole-file legacy zstd stream fails the `ZSTD_MAGIC` dispatch below
+    // and would report "not an mrs file"; name it by its real format.
+    if let Some(version) = legacy_zstd_version(bytes) {
+        return Err(MrsError::LegacyZstd(version).to_string());
+    }
     if bytes.len() >= 4 && bytes[..4] == ZSTD_MAGIC {
         let reader = UpstreamRuleSetReader::open(bytes).map_err(|e| e.to_string())?;
         let actual = behavior_from_type_tag(reader.behavior())?;
@@ -197,7 +207,7 @@ pub fn build_rule_set_from_mrs_with_behavior(
             RuleSetBehavior::Domain => {
                 let mut builder = DomainRuleSetBuilder::new();
                 let mut first_err = None;
-                reader
+                let skipped = reader
                     .for_each_domain(|d| {
                         if first_err.is_none() {
                             if strict {
@@ -210,6 +220,13 @@ pub fn build_rule_set_from_mrs_with_behavior(
                         }
                     })
                     .map_err(|e| e.to_string())?;
+                // No provider name is reachable from this layer — the
+                // refresh/parse callers in meow-config put `provider =
+                // %name` on their own log lines, so this warning stays
+                // generic rather than inventing a label.
+                if skipped > 0 {
+                    warn!("mrs: {skipped} stored keys skipped (not valid UTF-8)");
+                }
                 if let Some(e) = first_err {
                     return Err(e);
                 }
@@ -237,8 +254,7 @@ pub fn build_rule_set_from_mrs_with_behavior(
             ));
         }
     }
-    let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(compressed))
-        .map_err(|e| format!("mrs: zstd decompression failed: {e}"))?;
+    let decoder = zstd_decoder(compressed).map_err(|e| e.to_string())?;
     let mut first_err = None;
     let result = match hdr.type_tag {
         TYPE_DOMAIN => {
@@ -344,16 +360,10 @@ impl DomainRuleSetBuilder {
         if entry.is_empty() {
             return Ok(());
         }
-        let inserted = self.trie.insert(entry, ());
-        // `+.foo.com` should match both the bare `foo.com` and any
-        // subdomain (upstream mihomo semantics). `DomainTrie::insert`
-        // only registers the wildcards; also insert the bare host.
-        let bare_inserted = if let Some(rest) = entry.strip_prefix("+.") {
-            self.trie.insert(rest, ())
-        } else {
-            true
-        };
-        if inserted || bare_inserted {
+        // `+.foo.com` covers both the bare `foo.com` and any subdomain
+        // (upstream mihomo semantics) — `DomainTrie::insert` handles both
+        // halves natively, no supplementary bare insert.
+        if self.trie.insert(entry, ()) {
             self.count += 1;
             Ok(())
         } else {
@@ -491,11 +501,133 @@ impl RuleSet for IpCidrRuleSet {
 // Classical
 // ---------------------------------------------------------------------------
 
+// A domain pattern in a classical set is literal, including '*' and leading
+// dots. DomainTrie interprets these as wildcards, so it cannot index this run.
+#[derive(Default)]
+struct LiteralDomains {
+    exact: HashSet<Box<[u8]>>,
+    suffix: HashSet<Box<[u8]>>,
+}
+
+impl LiteralDomains {
+    // Cover DNS names without heap-allocating to fold a query. Longer rule
+    // payloads are still accepted and run through their existing matcher.
+    const MAX_KEY: usize = 255;
+
+    fn eligible(rule: &dyn Rule) -> bool {
+        matches!(rule.rule_type(), RuleType::Domain | RuleType::DomainSuffix)
+            && rule.payload().len() <= Self::MAX_KEY
+    }
+
+    fn insert(&mut self, rule: &dyn Rule) {
+        let keys = if rule.rule_type() == RuleType::Domain {
+            &mut self.exact
+        } else {
+            &mut self.suffix
+        };
+        // Both rule constructors have already canonicalized the stored key.
+        keys.insert(rule.payload().as_bytes().into());
+    }
+
+    fn contains(&self, host: &str) -> bool {
+        let bytes = host.as_bytes();
+        let exact = bytes.len() <= Self::MAX_KEY;
+        let mut key = bytes;
+        if !exact {
+            // Only a suffix following a literal dot can still fit this index.
+            let tail = &bytes[bytes.len() - Self::MAX_KEY - 1..];
+            let Some(dot) = tail.iter().position(|&b| b == b'.') else {
+                return false;
+            };
+            key = &tail[dot + 1..];
+        }
+        let mut folded = [0; Self::MAX_KEY];
+        if key.iter().any(u8::is_ascii_uppercase) {
+            let buf = &mut folded[..key.len()];
+            buf.copy_from_slice(key);
+            buf.make_ascii_lowercase();
+            key = buf;
+        }
+        if exact && self.exact.contains(key) {
+            return true;
+        }
+        if !self.suffix.is_empty() {
+            loop {
+                if self.suffix.contains(key) {
+                    return true;
+                }
+                let Some(dot) = key.iter().position(|&b| b == b'.') else {
+                    break;
+                };
+                key = &key[dot + 1..];
+            }
+        }
+        false
+    }
+}
+
+struct IndexedRun {
+    following: Vec<Box<dyn Rule>>,
+    domains: LiteralDomains,
+}
+
 pub struct ClassicalRuleSet {
-    rules: Vec<Box<dyn Rule>>,
+    head: Vec<Box<dyn Rule>>,
+    runs: Vec<IndexedRun>,
+    count: usize,
 }
 
 impl ClassicalRuleSet {
+    fn from_rules(rules: Vec<Box<dyn Rule>>) -> Self {
+        const MIN_RUN: usize = 64;
+        let count = rules.len();
+        let mut runs: Vec<IndexedRun> = Vec::new();
+        if count < MIN_RUN {
+            return Self {
+                runs,
+                head: rules,
+                count,
+            };
+        }
+        let mut head = Vec::new();
+        let mut rules = rules.into_iter();
+        while let Some(rule) = rules.next() {
+            let literal = LiteralDomains::eligible(rule.as_ref());
+            let ordered = runs.last_mut().map_or(&mut head, |run| &mut run.following);
+            ordered.push(rule);
+            if !literal {
+                continue;
+            }
+            // Leave the first literal in place: first-entry hits stay cheap.
+            let following = rules
+                .as_slice()
+                .iter()
+                .take_while(|r| LiteralDomains::eligible(r.as_ref()))
+                .count();
+            let rest = rules.by_ref().take(following);
+            if following < MIN_RUN - 1 {
+                ordered.extend(rest);
+                continue;
+            }
+            let mut domains = LiteralDomains::default();
+            for rule in rest {
+                domains.insert(rule.as_ref());
+            }
+            runs.push(IndexedRun {
+                following: Vec::new(),
+                domains,
+            });
+        }
+        Self { head, runs, count }
+    }
+
+    fn remaining_rules(&self) -> impl Iterator<Item = &dyn Rule> {
+        self.head
+            .iter()
+            .chain(self.runs.iter().flat_map(|run| &run.following))
+            .map(Box::as_ref)
+    }
+
     pub fn from_entries(entries: &[String], ctx: &ParserContext) -> Self {
         let mut builder = ClassicalRuleSetBuilder::new(ctx);
         for entry in entries {
@@ -545,10 +677,67 @@ impl<'a> ClassicalRuleSetBuilder<'a> {
         // `parse_logic_rule`).
         let mut fields = entry.splitn(3, ',');
         let first_field = fields.next().map_or("", str::trim);
+        // Compare against the config grammar's names, the same way
+        // `parse_rule` does — a mihomo API spelling must hit the guards
+        // too: `Match,x` would otherwise splice into an always-true
+        // `FinalRule`, and `DomainRegex,a,b` would bypass the
+        // comma-preserving path below and truncate to `a`.
+        let first_field = meow_common::RuleType::from_mihomo_name(first_field)
+            .map_or(first_field, |t| t.as_str());
         if first_field == "MATCH" {
             return Err(format!(
                 "'{entry}': MATCH is not allowed in a classical rule-set"
             ));
+        }
+        // Classical rules have no target column. Every byte after the first
+        // comma belongs to the regex, including repetition bounds and
+        // commas — same for the two process regex types (issue #974), all
+        // built through the shared matcher constructors.
+        if matches!(
+            first_field,
+            "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
+        ) {
+            // This path bypasses parse_rule, but must retain its input bound
+            // before allocating or compiling an untrusted provider expression.
+            let max_len = crate::parser::MAX_RULE_LINE_LEN;
+            if entry.len() > max_len {
+                return Err(format!("rule line exceeds {max_len} bytes"));
+            }
+            let pattern = entry.split_once(',').map_or("", |(_, tail)| tail.trim());
+            if pattern.is_empty() {
+                return Err(format!("'{entry}': missing payload"));
+            }
+            const PH: &str = crate::parser::LOGIC_INNER_PLACEHOLDER;
+            let rule: Box<dyn Rule> = match first_field {
+                "DOMAIN-REGEX" => Box::new(
+                    crate::domain_regex::DomainRegexRule::new(pattern, PH).map_err(|error| {
+                        format!(
+                            "'{}': invalid regex: {}",
+                            crate::parser::input_excerpt(entry),
+                            crate::parser::bounded_reason(&error.to_string())
+                        )
+                    })?,
+                ),
+                "PROCESS-NAME-REGEX" => Box::new(
+                    crate::process_pattern::ProcessPatternRule::new_regex(
+                        meow_common::RuleType::ProcessNameRegex,
+                        pattern,
+                        PH,
+                    )
+                    .map_err(|error| format!("'{entry}': {error}"))?,
+                ),
+                "PROCESS-PATH-REGEX" => Box::new(
+                    crate::process_pattern::ProcessPatternRule::new_regex(
+                        meow_common::RuleType::ProcessPathRegex,
+                        pattern,
+                        PH,
+                    )
+                    .map_err(|error| format!("'{entry}': {error}"))?,
+                ),
+                _ => unreachable!("first_field was matched above"),
+            };
+            self.rules.push(rule);
+            return Ok(());
         }
         // An empty or missing payload silently degrades to match-all for
         // the substring-match types (`DOMAIN-SUFFIX,` → ends_with(""),
@@ -556,15 +745,6 @@ impl<'a> ClassicalRuleSetBuilder<'a> {
         // class as MATCH — reject loudly (Class B, ADR-0002).
         if fields.next().map_or("", str::trim).is_empty() {
             return Err(format!("'{entry}': missing payload"));
-        }
-        // Comma-safe upstream regex payloads cannot be spliced
-        // unambiguously — the truncated payload could still be a
-        // valid-but-different regex. Reject loudly (Class B, ADR-0002).
-        if first_field == "DOMAIN-REGEX" && fields.next().is_some() {
-            return Err(format!(
-                "'{entry}': {first_field} payloads containing commas are \
-                 not supported in a classical rule-set"
-            ));
         }
         let patched = splice_placeholder_adapter(entry);
         match parse_rule(&patched, self.ctx) {
@@ -577,7 +757,7 @@ impl<'a> ClassicalRuleSetBuilder<'a> {
     }
 
     pub fn build(self) -> ClassicalRuleSet {
-        ClassicalRuleSet { rules: self.rules }
+        ClassicalRuleSet::from_rules(self.rules)
     }
 }
 
@@ -587,26 +767,28 @@ impl RuleSet for ClassicalRuleSet {
     }
 
     fn matches(&self, metadata: &Metadata, helper: &RuleMatchHelper) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.match_metadata(metadata, helper))
+        let matches =
+            |rules: &[Box<dyn Rule>]| rules.iter().any(|r| r.match_metadata(metadata, helper));
+        matches(&self.head)
+            || self
+                .runs
+                .iter()
+                .any(|run| run.domains.contains(metadata.rule_host()) || matches(&run.following))
     }
 
     fn len(&self) -> usize {
-        self.rules.len()
+        self.count
     }
 
     fn should_resolve_ip(&self) -> bool {
         // Dead rules can never fire — their metadata demands must not
         // leak into the aggregate (#625).
-        self.rules
-            .iter()
+        self.remaining_rules()
             .any(|rule| !rule.never_matches() && rule.should_resolve_ip())
     }
 
     fn should_find_process(&self) -> bool {
-        self.rules
-            .iter()
+        self.remaining_rules()
             .any(|rule| !rule.never_matches() && rule.should_find_process())
     }
 
@@ -619,9 +801,7 @@ impl RuleSet for ClassicalRuleSet {
             host: domain.into(),
             ..Default::default()
         };
-        self.rules
-            .iter()
-            .any(|r| r.match_metadata(&metadata, &RuleMatchHelper))
+        self.matches(&metadata, &RuleMatchHelper)
     }
 }
 
@@ -708,9 +888,8 @@ mod tests {
         assert!(!set.matches(&meta_host("nope.example"), &helper()));
         assert!(set.matches(&meta_host("fine.example"), &helper()));
 
-        // A comma-containing DOMAIN-REGEX payload cannot be represented —
-        // the entry must be rejected, not silently truncated to a
-        // different regex (`DOMAIN-REGEX,a,b` → regex "a").
+        // A classical regex has no target column: preserve the entire tail
+        // rather than truncating it to a different expression.
         let set = ClassicalRuleSet::from_entries(
             &[
                 "DOMAIN-REGEX,a,b".to_string(),
@@ -718,7 +897,9 @@ mod tests {
             ],
             &ParserContext::empty(),
         );
-        assert_eq!(set.len(), 1, "the ambiguous DOMAIN-REGEX must be dropped");
+        assert_eq!(set.len(), 2);
+        assert!(set.matches(&meta_host("a,b"), &helper()));
+        assert!(!set.matches(&meta_host("a"), &helper()));
         assert!(set.matches(&meta_host("ok.example"), &helper()));
 
         // Empty/missing payloads must not silently degrade to match-all
@@ -737,6 +918,141 @@ mod tests {
         // without the guard the set would match every connection.
         assert!(!set.matches(&meta_host(""), &helper()));
         assert!(set.matches(&meta_host("ok.example"), &helper()));
+    }
+
+    #[test]
+    fn classical_regex_preserves_comma_payloads() {
+        for (pattern, yes, no) in [
+            (
+                r"^api[0-9]{1,3}\.example$",
+                "api123.example",
+                "api1234.example",
+            ),
+            (r"^a,b\.example$", "a,b.example", "a.example"),
+            (r",example$", "a,example", "aexample"),
+            (
+                r"^node[0-9]{2,}\.example$",
+                "node123.example",
+                "node1.example",
+            ),
+        ] {
+            let ctx = ParserContext::empty();
+            let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+            builder
+                .push_checked(&format!("DOMAIN-REGEX,{pattern}"))
+                .unwrap();
+            let set = builder.build();
+            assert_eq!(set.len(), 1);
+            assert!(set.matches(&meta_host(yes), &helper()), "{pattern}");
+            assert!(!set.matches(&meta_host(no), &helper()), "{pattern}");
+        }
+
+        // The mihomo API spelling must hit the same path — `DomainRegex`
+        // would otherwise splice and truncate `a,b` to `a`.
+        let ctx = ParserContext::empty();
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        builder.push_checked("DomainRegex,a,b").unwrap();
+        let set = builder.build();
+        assert!(set.matches(&meta_host("a,b"), &helper()));
+        assert!(!set.matches(&meta_host("a"), &helper()));
+    }
+
+    /// The process regex types are comma-protected in classical payloads
+    /// too (issue #974): every byte after the first comma is the pattern —
+    /// a classical entry carries no target column.
+    #[test]
+    fn classical_process_regex_preserves_commas() {
+        let meta_proc = |name: &str| Metadata {
+            process: name.into(),
+            ..Default::default()
+        };
+        let ctx = ParserContext::empty();
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        builder
+            .push_checked("PROCESS-NAME-REGEX,^fo{1,3}$")
+            .unwrap();
+        builder.push_checked("PROCESS-NAME-REGEX,a,b").unwrap();
+        builder
+            .push_checked("ProcessPathRegex,^/opt/x,y/bin$")
+            .unwrap();
+        let set = builder.build();
+        assert_eq!(set.len(), 3);
+        assert!(set.matches(&meta_proc("foo"), &helper()));
+        assert!(!set.matches(&meta_proc("foooo"), &helper()));
+        assert!(set.matches(&meta_proc("a,b"), &helper()));
+        assert!(!set.matches(&meta_proc("a"), &helper()));
+        let meta_path = |p: &str| Metadata {
+            process_path: p.into(),
+            ..Default::default()
+        };
+        assert!(set.matches(&meta_path("/opt/x,y/bin"), &helper()));
+
+        // Wildcard types take the ordinary splice path — `?`/`*` keep
+        // working with the placeholder target.
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        builder.push_checked("PROCESS-NAME-WILDCARD,Cu?l*").unwrap();
+        let set = builder.build();
+        assert!(set.matches(&meta_proc("CURL.EXE"), &helper()));
+        assert!(!set.matches(&meta_proc("mycurl"), &helper()));
+
+        // An invalid process regex surfaces the same error class as
+        // DOMAIN-REGEX.
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        for entry in [
+            "PROCESS-NAME-REGEX",
+            "PROCESS-NAME-REGEX,",
+            "PROCESS-NAME-REGEX,[",
+            "PROCESS-PATH-REGEX,a{3,2}",
+        ] {
+            assert!(builder.push_checked(entry).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn classical_mihomo_spelling_still_rejects_match() {
+        // `Match` normalizes to MATCH through `from_mihomo_name` — without
+        // the normalized guard it would splice into an always-true
+        // `FinalRule` and make the provider match every connection.
+        let ctx = ParserContext::empty();
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        assert!(builder.push_checked("Match,DIRECT").is_err());
+        assert_eq!(builder.build().len(), 0);
+    }
+
+    #[test]
+    fn classical_regex_enforces_rule_line_byte_limit() {
+        let ctx = ParserContext::empty();
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        // Extended-mode comments make length-boundary fixtures cheap to compile.
+        let prefix = "DOMAIN-REGEX,(?x)^ok$#";
+        let at_limit = format!("{prefix}{}", "a".repeat(64 * 1024 - prefix.len()));
+        builder.push_checked(&at_limit).unwrap();
+        for suffix in ["a", "é"] {
+            let error = builder
+                .push_checked(&format!("{at_limit}{suffix}"))
+                .unwrap_err();
+            assert_eq!(error, "rule line exceeds 65536 bytes");
+        }
+        let set = builder.build();
+        assert_eq!(set.len(), 1);
+        assert!(set.matches(&meta_host("ok"), &helper()));
+        assert!(!set.matches(&meta_host("no"), &helper()));
+    }
+
+    #[test]
+    fn classical_regex_rejects_empty_and_malformed_payloads() {
+        let ctx = ParserContext::empty();
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        for entry in [
+            "DOMAIN-REGEX",
+            "DOMAIN-REGEX,",
+            "DOMAIN-REGEX,  ",
+            "DOMAIN-REGEX,[",
+            "DOMAIN-REGEX,a{3,2}",
+        ] {
+            assert!(builder.push_checked(entry).is_err(), "{entry}");
+        }
+        assert_eq!(builder.build().len(), 0);
     }
 
     #[test]
@@ -857,15 +1173,113 @@ mod tests {
         assert!(dead_geoip.never_matches());
         assert!(dead_and.never_matches());
 
-        let set = ClassicalRuleSet {
-            rules: vec![
-                dead_geoip,
-                dead_and,
-                Box::new(DomainSuffixRule::new("example.com", "")),
-            ],
-        };
+        let set = ClassicalRuleSet::from_rules(vec![
+            dead_geoip,
+            dead_and,
+            Box::new(DomainSuffixRule::new("example.com", "")),
+        ]);
         assert!(!set.should_resolve_ip());
         assert!(!set.should_find_process());
+    }
+
+    #[test]
+    fn indexed_classical_runs_match_the_ordered_rules() {
+        let ctx = ParserContext::empty();
+        let mut entries = (0..96)
+            .map(|i| format!("DOMAIN-SUFFIX,s{i}.test"))
+            .collect::<Vec<_>>();
+        entries.extend(
+            [
+                "DOMAIN,Exact.Test",
+                "DOMAIN-SUFFIX,*.literal.test",
+                "DOMAIN,É.test",
+                "DOMAIN-SUFFIX,.odd.test",
+                "OR,((DOMAIN,compound.test),(DOMAIN,x.test))",
+                "DST-PORT,443",
+            ]
+            .map(String::from),
+        );
+        entries.extend((0..96).map(|i| format!("DOMAIN,e{i}.test")));
+        entries.push("DOMAIN,e0.test".into());
+        let mut builder = ClassicalRuleSetBuilder::new(&ctx);
+        for entry in &entries {
+            builder.push_checked(entry).unwrap();
+        }
+        let reference = builder.rules;
+        let set = ClassicalRuleSet::from_entries(&entries, &ctx);
+        assert_eq!(set.len(), entries.len());
+        assert_eq!(set.runs.len(), 2);
+        for host in [
+            "S95.TeSt.",
+            "sub.s95.test",
+            "nots95.test",
+            "Exact.Test",
+            "sub.exact.test",
+            "*.literal.test",
+            "a.literal.test",
+            "a..odd.test",
+            "é.test",
+            "É.test",
+            "compound.test",
+            "e0.test",
+            "e95.test",
+            "miss.test",
+            "",
+            ".",
+        ] {
+            let mut m = Metadata {
+                host: host.into(),
+                ..Default::default()
+            };
+            let expected = |m: &Metadata| {
+                reference
+                    .iter()
+                    .any(|r| r.match_metadata(m, &RuleMatchHelper))
+            };
+            assert_eq!(set.matches_domain(host), expected(&m), "{host}");
+            m.sniff_host = "unknown.test".into();
+            assert_eq!(set.matches(&m, &RuleMatchHelper), expected(&m), "{host}");
+            m.dst_port = 443;
+            assert_eq!(set.matches(&m, &RuleMatchHelper), expected(&m));
+        }
+    }
+
+    #[test]
+    fn indexed_domains_respect_long_names_and_label_boundaries() {
+        let ctx = ParserContext::empty();
+        // Leave the very first exact rule on the ordered fast path.
+        let mut entries: Vec<_> = (0..64).map(|i| format!("DOMAIN,r{i}.example")).collect();
+        let max = "a".repeat(LiteralDomains::MAX_KEY);
+        let long = "x".repeat(LiteralDomains::MAX_KEY + 1);
+        entries.extend([
+            format!("DOMAIN-SUFFIX,{max}"),
+            "DOMAIN,exact.example".into(),
+            "DOMAIN-SUFFIX,bar.example".into(),
+            format!("DOMAIN-SUFFIX,{long}"),
+            "IP-CIDR,192.0.2.0/24".into(),
+        ]);
+        let set = ClassicalRuleSet::from_entries(&entries, &ctx);
+        assert!(set.should_resolve_ip());
+        assert!(!set.should_find_process());
+        for (host, want) in [
+            (
+                format!("{}.{}", "é".repeat(200), max.to_ascii_uppercase()),
+                true,
+            ),
+            (format!("p{max}"), false),
+            (format!("{long}.EXACT.example"), false),
+            (format!("{long}.BAR.example"), true),
+            (format!("deep.{long}"), true),
+            (format!("p{long}"), false),
+        ] {
+            assert_eq!(set.matches_domain(&host), want);
+            let meta = Metadata {
+                host: "ignored.example".into(),
+                sniff_host: host.into(),
+                ..Default::default()
+            };
+            assert_eq!(set.matches(&meta, &RuleMatchHelper), want);
+        }
     }
 
     #[test]
@@ -963,5 +1377,34 @@ mod tests {
             panic!("strict must reject a malformed mrs entry");
         };
         assert!(err.contains("+."), "unexpected: {err}");
+    }
+
+    /// Legacy zstd frames report by name at both mrs entry points: a
+    /// legacy *payload* inside an `MRS!` container, and a whole-file
+    /// legacy stream that fails the `ZSTD_MAGIC` dispatch.
+    #[test]
+    fn mrs_legacy_zstd_reports_by_name() {
+        use crate::mrs_parser::{MRS_MAGIC, MRS_VERSION, TYPE_DOMAIN};
+        let ctx = ParserContext::default();
+
+        let mut wrapped = Vec::new();
+        wrapped.extend_from_slice(&MRS_MAGIC);
+        wrapped.push(MRS_VERSION);
+        wrapped.push(TYPE_DOMAIN);
+        wrapped.extend_from_slice(&1u32.to_be_bytes());
+        wrapped.extend_from_slice(&[0x26, 0xB5, 0x2F, 0xFD]); // v0.6 frame magic
+        wrapped.extend_from_slice(b"garbage");
+        let Err(err) = build_rule_set_from_mrs_with_behavior(&wrapped, &ctx, None, false) else {
+            panic!("legacy payload must not parse");
+        };
+        assert!(err.contains("legacy zstd frame (v0.6"), "unexpected: {err}");
+
+        let mut whole_file = Vec::from([0x24, 0xB5, 0x2F, 0xFD]); // v0.4 frame magic
+        whole_file.extend_from_slice(b"garbage");
+        assert!(is_mrs_bytes(&whole_file));
+        let Err(err) = build_rule_set_from_mrs_with_behavior(&whole_file, &ctx, None, false) else {
+            panic!("whole-file legacy stream must not parse");
+        };
+        assert!(err.contains("legacy zstd frame (v0.4"), "unexpected: {err}");
     }
 }

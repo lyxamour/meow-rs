@@ -37,7 +37,8 @@
 //!
 //! The per-process BoringSSL `SSL_CTX` is memoised keyed on the
 //! [`TlsConfig`] fields that shape it (`fingerprint`, `curves`,
-//! `alpn`, `skip_cert_verify`).  A subscription with hundreds of TLS
+//! `alpn`, `skip_cert_verify`) plus whether [`TlsLayer::with_system_roots`]
+//! asked for a native-store snapshot.  A subscription with hundreds of TLS
 //! proxies therefore costs one context per distinct key rather than
 //! one per proxy.
 //! Configs carrying `additional_roots` / `client_cert` (or the
@@ -52,6 +53,19 @@ use crate::{Result, Stream, Transport, TransportError};
 
 pub(crate) mod boring_backend;
 pub(crate) mod boring_stream;
+pub mod distrust;
+pub mod server;
+
+/// The Mozilla CA bundle, parsed once per process. `X509` is refcounted,
+/// so a store built from these clones shares the parsed certificates.
+///
+/// # Panics
+///
+/// Only if the vendored `webpki-root-certs` bundle fails to parse, which a
+/// build of a released bundle never does.
+pub fn mozilla_roots() -> &'static [boring::x509::X509] {
+    boring_backend::boring_roots()
+}
 
 use boring_backend::{BoringInner, LazyBoringInner};
 
@@ -76,11 +90,18 @@ pub enum EchOpts {
 ///
 /// Built by `meow-config` from `reality-opts:`. The public key is the server's
 /// X25519 public key, and `short_id` is the decoded, zero-padded short id.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RealityConfig {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
     pub support_x25519_mlkem768: bool,
+    /// Clock for the REALITY auth-payload timestamp. `meow-config` sets
+    /// this to the daemon's protocol clock (`meow_common::protocol_now`)
+    /// so an `ntp:`-observed offset reaches the one protocol field a
+    /// remote validates; `None` falls back to `SystemTime::now`
+    /// (issue #974). A bare `fn` keeps `meow-transport` dependency-free
+    /// (ADR-0001).
+    pub protocol_clock: Option<fn() -> std::time::SystemTime>,
 }
 
 /// TLS layer configuration, built by `meow-config` from YAML and passed
@@ -242,6 +263,9 @@ enum TlsBackend {
 /// the in-tree REALITY path instead.
 pub struct TlsLayer {
     backend: TlsBackend,
+    /// The `client-fingerprint` profile the config resolved (issue #974) —
+    /// kept for observational reads: the `SSL_CTX` shaping itself is opaque.
+    fingerprint: Option<String>,
 }
 
 impl TlsLayer {
@@ -261,6 +285,21 @@ impl TlsLayer {
     /// * [`TransportError::Config`] — `client_cert` PEM is unparseable.
     /// * [`TransportError::Tls`] — client cert + key don't match.
     pub fn new(config: &TlsConfig) -> Result<Self> {
+        Self::from_config(config, false)
+    }
+
+    /// Like [`Self::new`], but the verify store is the Mozilla bundle plus a
+    /// process-lifetime snapshot of the OS trust store.
+    ///
+    /// Internal HTTPS (`meow-config::internal_http`) uses this unless
+    /// `MEOW_HTTP_SYSTEM_CA=false`. Outbound proxy TLS stays on [`Self::new`].
+    /// Hostname, chain, and distrust checks are unchanged. Native anchors
+    /// are loaded once; restart to pick up trust-store changes.
+    pub fn with_system_roots(config: &TlsConfig) -> Result<Self> {
+        Self::from_config(config, true)
+    }
+
+    fn from_config(config: &TlsConfig, include_system_roots: bool) -> Result<Self> {
         #[cfg(not(feature = "reality"))]
         if config.reality.is_some() {
             return Err(crate::TransportError::Config(
@@ -285,6 +324,7 @@ impl TlsLayer {
         if config.reality.is_some() {
             return Ok(Self {
                 backend: TlsBackend::Reality(crate::reality_tls::RealityTlsLayer::new(&config)?),
+                fingerprint: config.fingerprint.clone(),
             });
         }
 
@@ -304,11 +344,25 @@ impl TlsLayer {
             fingerprint = ?config.fingerprint,
             ech = config.ech.is_some(),
             sni = ?config.sni,
+            include_system_roots,
             "TLS: BoringSSL backend (lazy init)"
         );
+        let fingerprint = config.fingerprint.clone();
         Ok(Self {
-            backend: TlsBackend::Boring(Box::new(LazyBoringInner::new(config))),
+            backend: TlsBackend::Boring(Box::new(LazyBoringInner::new(
+                config,
+                include_system_roots,
+            ))),
+            fingerprint,
         })
+    }
+
+    /// The `client-fingerprint` profile this layer shapes its ClientHello
+    /// with — `None` when unshaped (BoringSSL's default hello). The value
+    /// as configured, even when it names a profile the backend defers to
+    /// defaults over.
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.fingerprint.as_deref()
     }
 
     /// Handshake over a caller-owned stream type, returning the concrete
@@ -393,5 +447,9 @@ impl Transport for TlsLayer {
             TlsBackend::Reality(r) => r.connect(inner).await,
             TlsBackend::Boring(lazy) => lazy.connect(inner).await,
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }

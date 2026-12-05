@@ -14,27 +14,89 @@ listener-http = []
 listener-socks5 = []
 listener-tproxy = []
 listener-mixed = ["listener-http", "listener-socks5"]
+# lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
+# Weak dep — silently inert unless `listener-tun` also pulls lwip in.
+lwip-libc-malloc = ["lwip?/libc-malloc"]
 # TUN inbound (issue #326) — transparent proxy on platforms without a
 # tproxy/REDIRECT firewall (Windows). Off by default: pulls in the device,
 # userspace-stack, and route-control deps below.
 listener-tun = [
     "dep:tun-rs",
+    "dep:boring",
     "dep:lwip",
     "dep:futures",
     "dep:route_manager",
     "dep:meow-dns",
     "dep:ipnet",
     "dep:windows-sys",
+    "dep:netlink-packet-core",
+    "dep:netlink-packet-route",
+    "dep:netlink-sys",
 ]
-# Shadowsocks encrypted-server inbound. Reuses the `shadowsocks` crate's
-# server-side ProxyListener/ProxySocket (the same crate already used by the
-# outbound `ss` adapter) and the shared simple-obfs codec from meow-transport.
-# Off by default (server scenario); excluded from the app's `full`/`minimal`
-# bundles — enable with an explicit `--features listener-shadowsocks`.
+# Shadowsocks encrypted-server inbound. AEAD-v1 TCP uses meow-proxy's fast
+# server codec; other TCP ciphers and the UDP relay reuse the `shadowsocks`
+# crate's server-side ProxyListener/ProxySocket, with simple-obfs from
+# meow-transport. Off by default in this crate; the app's `full` bundle (the
+# release binaries) turns it on, `minimal` leaves it out.
 listener-shadowsocks = [
     "dep:shadowsocks",
     "dep:meow-transport",
     "meow-transport/simple-obfs",
+    "dep:meow-proxy",
+    "meow-proxy/ss",
+]
+# WireGuard inbound (`listeners: - type: wireguard`): meow is the WG
+# responder on one UDP port serving a static peer table; inner TCP flows
+# are terminated by a smoltcp userspace stack, inner UDP by a per-flow
+# dial_udp path — semantically a TUN inbound carried over WireGuard.
+# Opt-in (the app's `full` bundle carries it, `minimal` does not). The
+# `meow-dns` edge is for the snooping-table `prefill_host` the TCP tail
+# shares with the TUN inbound; `smoltcp` is a direct dep because the
+# actor holds Interface/SocketSet/TcpSocket itself rather than going
+# through meow-wgstack.
+listener-wireguard = [
+    "dep:meow-wireguard",
+    "meow-wireguard/wireguard-boring",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:ipnet",
+    "dep:bytes",
+    "dep:meow-dns",
+    "dep:rand",
+]
+# AnyTLS server inbound (`listeners: - type: anytls`) — BoringSSL TLS
+# termination (never the vendored crate's rustls `server` fixture),
+# multi-user auth, v1/v2 sessions routed through the tunnel (TCP +
+# UoT v2). Opt-in; `full` carries it, `minimal` does not.
+listener-anytls = [
+    "dep:meow-anytls",
+    "dep:tokio-boring",
+    "dep:boring",
+    "dep:meow-config",
+    "dep:bytes",
+]
+# VLESS server inbound (`listeners: - type: vless`) with XTLS Vision:
+# TLS 1.3/REALITY termination, UUID auth and TCP routing through the
+# tunnel. Opt-in; `full` carries it, `minimal` does not.
+listener-vless = [
+    "dep:meow-config",
+    "dep:meow-transport",
+    "meow-transport/tls",
+    "meow-transport/reality",
+    "dep:meow-proxy",
+    "dep:bytes",
+    "meow-proxy/vless-vision",
+    # The XUDP server codec lives in meow-proxy's `mux` module (it shares
+    # Mux.Cool wire constants with the client session driver). In every
+    # app build that carries this listener `mux` is already present
+    # (`full` bundles both, `minimal` neither), so this edge costs real
+    # binaries nothing; splitting the server codec out of the client
+    # feature is a meow-proxy-side follow-up.
+    "meow-proxy/mux",
+    # REALITY cover self-loop detection enumerates local interface
+    # addresses through GetAdaptersAddresses on Windows (the dep itself is
+    # target-gated, so this edge is inert elsewhere).
+    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -44,6 +106,9 @@ meow-tunnel = { workspace = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Accepted-socket TCP keepalive (`tcp_posture::apply`) — unconditional: the
+# helper is `#[cfg]`-gated internally per platform, not dep-gated.
+socket2 = { workspace = true }
 libc = "0.2"
 smallvec = { workspace = true }
 smol_str = { workspace = true }
@@ -53,10 +118,36 @@ futures = { workspace = true, optional = true }
 route_manager = { workspace = true, optional = true }
 meow-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
+# listener-wireguard: vendored boringtun noise (responder side) + the
+# smoltcp/tokio plumbing shared with the WG outbound pump. The actor
+# itself holds smoltcp types, so smoltcp is a direct optional dep.
+meow-wireguard = { workspace = true, optional = true }
+meow-wgstack = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+# listener-wireguard: the smoltcp interface's ISN/ephemeral-port seed.
+rand = { workspace = true, optional = true }
 # listener-shadowsocks
 shadowsocks = { workspace = true, optional = true }
+# listener-tun/listener-anytls: QUIC Initial decryption for the QUIC
+# sniffer / the AnyTLS inbound's TLS acceptor (the same BoringSSL every
+# TLS path links).
+boring = { workspace = true, optional = true }
+# listener-anytls: BoringSSL's tokio accept driver.
+tokio-boring = { workspace = true, optional = true }
+# listener-anytls: the vendored AnyTLS session/padding/UoT codec (its
+# `server` feature stays off — that fixture is rustls-based).
+meow-anytls = { workspace = true, optional = true }
+# listener-anytls/listener-vless: `resolve_home_contained` for
+# `certificate`/`private-key` path resolution (same contract the API TLS
+# endpoint keeps).
+meow-config = { workspace = true, optional = true }
 meow-transport = { workspace = true, optional = true }
+# listener-vless: the narrow server-side VLESS/Vision codec surface
+# (`vless_inbound`) — no outbound adapter is linked through this edge.
+meow-proxy = { workspace = true, optional = true }
 parking_lot.workspace = true
+anyhow = { workspace = true }
 
 [dev-dependencies]
 meow-config = { workspace = true }
@@ -65,10 +156,30 @@ tokio = { workspace = true, features = ["test-util"] }
 meow-dns = { workspace = true }
 meow-trie = { workspace = true }
 ipnet = { workspace = true }
-shadowsocks = { workspace = true }
+# Test-only replay-filter build: feature unification makes listener
+# integration binaries exercise the fast codec with upstream's #442
+# salt-registration machinery present. Release builds are unaffected.
+shadowsocks = { workspace = true, features = ["security-replay-attack-detect"] }
 async-trait = { workspace = true }
 tracing-subscriber = { workspace = true }
 smol_str = { workspace = true }
+# wireguard_listener.rs: the outbound adapter is the in-process WG
+# client driving the listener over loopback UDP.
+meow-proxy = { workspace = true, features = ["wireguard"] }
+x25519-dalek = { workspace = true }
+base64 = { workspace = true }
+rcgen = "0.13"
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+# vless_reality_mimic_finished.rs: the controlled client-Finished tests
+# re-seal TLS 1.3 records with independently derived keys (the whole point
+# is a client-side key schedule that shares no code with the transport's).
+aes-gcm = { workspace = true }
+tempfile = { workspace = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
@@ -80,9 +191,21 @@ windows-sys = { version = "0.60", optional = true, features = [
     "Win32_Networking_WinSock",
 ] }
 
+# listener-tun: global auto-route installs policy rules and a routing table
+# of its own over rtnetlink (`tun/policy_route.rs`). The same versions
+# route_manager already pulls in on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-packet-core = { version = "0.9", optional = true }
+netlink-packet-route = { version = "0.33", optional = true }
+netlink-sys = { version = "0.8", optional = true }
+
 [[test]]
 name = "ss_listener_integration"
 required-features = ["listener-shadowsocks"]
+
+[[test]]
+name = "wireguard_listener"
+required-features = ["listener-wireguard"]
 
 [lints]
 workspace = true

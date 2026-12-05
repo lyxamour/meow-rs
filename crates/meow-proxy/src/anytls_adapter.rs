@@ -16,13 +16,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use anytls_rs::client::Client as AnytlsClient;
-use anytls_rs::client::UDP_OVER_TCP_MAGIC_ADDR;
+use anytls_rs::client::{Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR};
 use anytls_rs::padding::PaddingFactory;
-use anytls_rs::session::{Session, Stream as AnytlsStream};
-use anytls_rs::{AsyncStream, TlsConnect, TlsConnectFuture};
+use anytls_rs::session::{Session, Stream as AnytlsStream, StreamIo};
+use anytls_rs::{AsyncStream, SyncStream, TlsConnect, TlsConnectFuture};
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use meow_transport::tls::{TlsConfig, TlsLayer};
 use meow_transport::Transport as _;
 use parking_lot::Mutex;
@@ -30,10 +29,81 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result, WriteBytes,
 };
 
+use crate::certificate_pin::parse_cert_pin;
 use crate::uot::{encode_uot_addr, encode_uot_addr_domain, read_uot_addr};
+
+/// Optional TLS settings using mihomo's AnyTLS field names and defaults.
+#[derive(Debug, Clone, Default)]
+pub struct AnytlsTlsOptions {
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    pub fingerprint: Option<String>,
+    pub name_cert_verify: Option<String>,
+    pub client_fingerprint: Option<String>,
+    pub alpn: Vec<String>,
+}
+
+impl AnytlsTlsOptions {
+    fn tls_config(&self, name: &str, server: &str) -> std::result::Result<TlsConfig, String> {
+        if self.alpn.iter().any(|s| s.is_empty() || s.len() > 255) {
+            return Err(format!(
+                "anytls[{name}]: alpn entries must contain 1 to 255 bytes"
+            ));
+        }
+        let effective_sni = self
+            .sni
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(server);
+        let server_name =
+            normalize_server_name(effective_sni).map_err(|e| format!("anytls[{name}]: {e}"))?;
+        let verify_name = self
+            .name_cert_verify
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|value| normalize_name(value, "name-cert-verify"))
+            .transpose()
+            .map_err(|e| format!("anytls[{name}]: {e}"))?;
+        let cert_pin = self
+            .fingerprint
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|value| parse_cert_pin(value, &format!("anytls[{name}]")))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        // Profile names are matched case-insensitively (upstream lowercases
+        // before its lookup); `Chrome` must not silently fall back to the
+        // default ClientHello.
+        let fingerprint = self
+            .client_fingerprint
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "none");
+        // Mihomo's explicit verification name overrides skip-cert-verify;
+        // a configured pin owns verification independently of that flag.
+        let skip_cert_verify = self.skip_cert_verify && verify_name.is_none() && cert_pin.is_none();
+        if self.skip_cert_verify && !skip_cert_verify {
+            // Say so once at load rather than let a user believe
+            // verification is off when it is not (hysteria2 parity).
+            tracing::warn!(
+                "anytls[{name}]: skip-cert-verify is ignored because fingerprint \
+                 or name-cert-verify is set; the server certificate is verified"
+            );
+        }
+        Ok(TlsConfig {
+            verify_name,
+            cert_pin,
+            fingerprint,
+            alpn: self.alpn.clone(),
+            skip_cert_verify,
+            ..TlsConfig::new(server_name)
+        })
+    }
+}
 
 /// AnyTLS outbound adapter.
 pub struct AnytlsAdapter {
@@ -44,7 +114,9 @@ pub struct AnytlsAdapter {
     /// The adapter's own TLS layer, `Arc`-shared with the `TlsConnect` hook
     /// given to the anytls client. `connect_over` runs it directly on the
     /// relay-supplied stream because `TlsConnect::connect` is typed on
-    /// `TcpStream` while a relay stream is a generic `meow_transport::Stream`.
+    /// `TcpStream` while a relay stream is a generic `meow_transport::Stream`;
+    /// an injected `dialer-proxy` reaches the same layer through
+    /// `TlsConnect::connect_stream` inside the client.
     tls_layer: Arc<TlsLayer>,
     udp: bool,
 }
@@ -69,6 +141,35 @@ impl AnytlsAdapter {
         skip_cert_verify: bool,
         udp: bool,
     ) -> std::result::Result<Self, String> {
+        let options = AnytlsTlsOptions {
+            sni: sni.map(str::to_string),
+            skip_cert_verify,
+            ..Default::default()
+        };
+        Self::new_with_tls(name, server, port, password, &options, udp)
+    }
+
+    /// Build an adapter with certificate verification and ClientHello options.
+    pub fn new_with_tls(
+        name: &str,
+        server: &str,
+        port: u16,
+        password: &str,
+        options: &AnytlsTlsOptions,
+        udp: bool,
+    ) -> std::result::Result<Self, String> {
+        let tls_config = options.tls_config(name, server)?;
+        Self::build(name, server, port, password, &tls_config, udp)
+    }
+
+    fn build(
+        name: &str,
+        server: &str,
+        port: u16,
+        password: &str,
+        tls_config: &TlsConfig,
+        udp: bool,
+    ) -> std::result::Result<Self, String> {
         // Bridge meow_common's outbound-socket hooks (resolver-aware TCP
         // dialer + Android `SocketProtector`) into anytls-rs's separate
         // registries exactly once — see `install_anytls_bridges`.
@@ -76,20 +177,12 @@ impl AnytlsAdapter {
 
         let server_addr = format!("{server}:{port}");
 
-        let effective_sni = sni.filter(|s| !s.trim().is_empty()).unwrap_or(server);
-        let server_name =
-            normalize_server_name(effective_sni).map_err(|e| format!("anytls[{name}]: {e}"))?;
-
         // Same BoringSSL TlsLayer every other TLS outbound uses; the
         // SSL_CTX is shared across proxies with the same shaping key.
         // `Arc`-shared with `MeowTlsConnect` so `connect_over` can run the
         // identical handshake on a relay-supplied stream.
         let tls_layer = Arc::new(
-            TlsLayer::new(&TlsConfig {
-                skip_cert_verify,
-                ..TlsConfig::new(server_name)
-            })
-            .map_err(|e| format!("anytls[{name}]: tls config: {e}"))?,
+            TlsLayer::new(tls_config).map_err(|e| format!("anytls[{name}]: tls config: {e}"))?,
         );
         let tls: Arc<dyn TlsConnect> = Arc::new(MeowTlsConnect {
             layer: Arc::clone(&tls_layer),
@@ -107,6 +200,33 @@ impl AnytlsAdapter {
             tls_layer,
             udp,
         })
+    }
+
+    /// Inject the `dialer-proxy` dialer every AnyTLS session's transport
+    /// is established through (Batch-2 parity with WireGuard/hysteria2).
+    ///
+    /// The config layer attaches this only for a real chain
+    /// (`dialer.is_proxy()`); the no-op `DirectDialer` keeps the client's
+    /// own `connect_tcp_host` path. The dialer returns the raw chained
+    /// stream — the vendored client then runs its usual TLS handshake
+    /// (`connect_stream`), auth and session setup on top, and the session
+    /// pools like a direct one (the client holds one transport class, so
+    /// pooled sessions can never be mixed across paths). `udp: true`
+    /// UoT rides the same chained session, so injected UDP works — it
+    /// only needs the front to carry TCP.
+    ///
+    /// `connect_over` is unaffected: it bypasses both the dialer and the
+    /// pool, staying the unpooled single-purpose path it always was.
+    pub fn with_dialer(mut self, dialer: Arc<dyn crate::dialer::TcpDialer>) -> Self {
+        self.client
+            .set_transport_dialer(Arc::new(ChainedTransportDialer(dialer)));
+        self
+    }
+
+    /// Live and idle session counts `(live, idle)`. Integration tests wait
+    /// for idle return after Drop before asserting sequential reuse.
+    pub fn pool_counts(&self) -> (usize, usize) {
+        self.client.session_pool_counts()
     }
 }
 
@@ -131,23 +251,25 @@ impl ProxyAdapter for AnytlsAdapter {
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let host = anytls_tcp_destination(metadata)?;
         let port = metadata.dst_port;
-        let (stream, session) = self
+        let pooled = self
             .client
             .create_proxy_stream((host, port))
             .await
             .map_err(|e| anytls_err("dial", e))?;
-        Ok(Box::new(AnytlsConn::new(stream, session)))
+        Ok(Box::new(AnytlsConn::from_pooled(pooled)))
     }
 
     /// Run TLS + the AnyTLS session handshake over an existing stream
     /// (relay chain).
     ///
-    /// The vendored client's `TlsConnect` hook is typed on `TcpStream`, so
-    /// the adapter runs its shared `TlsLayer` itself and hands the
-    /// handshaken stream to `create_proxy_stream_on_tls`. The session that
-    /// comes back is **not** pooled — pooling it would let a later direct
-    /// `dial_tcp` silently reuse the relay channel — so the returned conn
-    /// owns it and closes it on drop.
+    /// The vendored client's pool path dials its own transport, so the
+    /// adapter runs its shared `TlsLayer` itself and hands the handshaken
+    /// stream to `create_proxy_stream_on_tls`. The session that comes
+    /// back is **not** pooled — pooling it would let a later `dial_tcp`
+    /// silently reuse the relay channel — so the returned conn owns it
+    /// and closes it on drop. The injected `dialer-proxy` path is
+    /// different: there the *client* dials the chain itself, so those
+    /// sessions pool normally.
     async fn connect_over(
         &self,
         stream: Box<dyn ProxyConn>,
@@ -175,11 +297,11 @@ impl ProxyAdapter for AnytlsAdapter {
     ///
     /// Mirrors mihomo `adapter/outbound/anytls.go: ListenPacketContext`: a
     /// plain proxy stream to the magic destination, then sing-box's `uot`
-    /// framing on top of it. The uot request is flushed on the open path,
-    /// ahead of the SYNACK wait — sing-box's inbound reads the request before
-    /// it reports handshake success, so sending it lazily with the first
-    /// datagram (upstream's `uot.NewLazyConn` shape) deadlocks against
-    /// sing-box (issue #535).
+    /// framing on top of it. The uot request rides the open's first flush:
+    /// sing-box's inbound reads it before reporting handshake success
+    /// (issue #535), and since the open no longer waits for SYNACK that
+    /// ordering can no longer deadlock — the eager write is a latency
+    /// measure over upstream's lazy `uot.NewLazyConn` shape.
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.udp {
             return Err(MeowError::NotSupported(
@@ -199,7 +321,7 @@ impl ProxyAdapter for AnytlsAdapter {
             }
             None => None,
         };
-        let (stream, session) = self
+        let pooled = self
             .client
             .create_proxy_stream_with_payload(
                 (UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0),
@@ -207,9 +329,8 @@ impl ProxyAdapter for AnytlsAdapter {
             )
             .await
             .map_err(|e| anytls_err("udp dial", e))?;
-        Ok(Box::new(AnytlsPacketConn::new(
-            stream,
-            session,
+        Ok(Box::new(AnytlsPacketConn::from_pooled(
+            pooled,
             write_target,
         )))
     }
@@ -223,6 +344,10 @@ impl ProxyAdapter for AnytlsAdapter {
 
     fn health(&self) -> &ProxyHealth {
         &self.health
+    }
+
+    fn client_fingerprint(&self) -> Option<&str> {
+        self.tls_layer.fingerprint()
     }
 }
 
@@ -251,36 +376,45 @@ fn anytls_tcp_destination(metadata: &Metadata) -> Result<String> {
         .ok_or_else(|| MeowError::Proxy("anytls dial: missing destination host and IP".to_string()))
 }
 
-/// Bridge `(Arc<Stream>, Arc<Session>)` into a `ProxyConn`-shaped value.
+/// Bridge a pooled (or unpooled) AnyTLS stream into a `ProxyConn`.
 ///
 /// The upstream `Stream` impls `AsyncRead`/`AsyncWrite` on `Pin<&mut Self>`,
-/// but `create_proxy_stream` only hands us an `Arc<Stream>` — we can never
-/// obtain `&mut Stream`. So we re-implement the traits against its public
-/// reader and cancellation-safe writer-channel APIs.
-// The pending read future is `Send` but not `Sync`; `ProxyConn` requires
-// `Sync`, so it is wrapped in `parking_lot::Mutex`.
-type PendingRead = Pin<Box<dyn std::future::Future<Output = io::Result<Vec<u8>>> + Send>>;
-
+/// but the client hands us an `Arc<Stream>` — we can never obtain `&mut Stream`.
+/// So we re-implement the traits against its public reader and
+/// cancellation-safe writer-channel APIs.
 struct AnytlsConn {
-    stream: Arc<AnytlsStream>,
-    // Keep the owning session alive even if the adapter is dropped while
-    // this connection is still in use.
-    session: Arc<Session>,
+    stream: StreamIo,
+    /// Owned (unpooled) session only — closed on Drop. The pooled path
+    /// must not clone `PooledStream::session()`; that handle would
+    /// outlive exclusive checkout (issue #1015).
+    session: Option<Arc<Session>>,
+    /// Pooled checkout guard. Taken on FIN so Drop does not close a
+    /// session that should return to idle.
+    pooled: Mutex<Option<PooledStream>>,
     /// `true` when the session was built for this conn alone (relay
     /// `connect_over`) and is not shared through the client's pool — it is
     /// closed when the conn drops rather than living until the transport
     /// dies (the heartbeat only reaps sessions whose peer stops answering).
     session_owned: bool,
-    pending_read: Mutex<Option<PendingRead>>,
 }
 
 impl AnytlsConn {
+    #[cfg(test)]
     fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
-            stream,
-            session,
+            stream: StreamIo::new(stream),
+            session: Some(session),
+            pooled: Mutex::new(None),
             session_owned: false,
-            pending_read: Mutex::new(None),
+        }
+    }
+
+    fn from_pooled(pooled: PooledStream) -> Self {
+        Self {
+            stream: StreamIo::new(Arc::clone(pooled.stream())),
+            session: None,
+            pooled: Mutex::new(Some(pooled)),
+            session_owned: false,
         }
     }
 
@@ -288,19 +422,23 @@ impl AnytlsConn {
     /// path — the session is deliberately unpooled).
     fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
-            stream,
-            session,
+            stream: StreamIo::new(stream),
+            session: Some(session),
+            pooled: Mutex::new(None),
             session_owned: true,
-            pending_read: Mutex::new(None),
         }
     }
 
     /// Best-effort FIN for just this stream, idempotent across `poll_shutdown`
     /// and `Drop`. Emits a `Fin` control frame so the server releases the
     /// proxied target connection and evicts the per-stream map entry (issue
-    /// #201 item 4). The session is pooled and multiplexes other streams, so
-    /// this must never close the session itself.
+    /// #201 item 4). A pooled checkout is transferred to the FIN waiter so
+    /// a healthy session can return to idle instead of being closed.
     fn fin_stream(&self) {
+        if let Some(mut pooled) = self.pooled.lock().take() {
+            pooled.start_close();
+            return;
+        }
         // `Stream::close` uses the same FIFO as `send_data`, so all accepted
         // data is written before FIN. It is synchronous and idempotent.
         self.stream.close();
@@ -313,39 +451,42 @@ impl AsyncRead for AnytlsConn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let remaining = buf.remaining();
-        if remaining == 0 {
-            return Poll::Ready(Ok(()));
-        }
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
 
-        let mut guard = self.pending_read.lock();
-        if guard.is_none() {
-            let reader = Arc::clone(self.stream.reader());
-            let fut = async move {
-                let mut g = reader.lock().await;
-                let mut tmp = vec![0u8; remaining];
-                let n = g
-                    .read(&mut tmp)
-                    .await
-                    .map_err(|e| io::Error::other(format!("anytls read: {e}")))?;
-                tmp.truncate(n);
-                Ok(tmp)
-            };
-            *guard = Some(Box::pin(fut));
-        }
-        let fut = guard.as_mut().expect("just set");
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(data)) => {
-                *guard = None;
-                buf.put_slice(&data);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => {
-                *guard = None;
-                Poll::Ready(Err(e))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+/// The relay's owned-buffer write path: the `BytesMut` region moves into
+/// the anytls frame payload via `split_to` — the `copy_from_slice`
+/// `poll_write` would pay is gone on this direction. The conn declares
+/// the frame's headroom want so the relay leads every fill with the
+/// 7-byte reserved prefix the stream overlays its header into: one fill
+/// becomes one contiguous wire frame.
+impl WriteBytes for AnytlsConn {
+    fn poll_write_bytes(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Option<BytesMut>,
+    ) -> Poll<io::Result<()>> {
+        // WriteBytes-contract gate (debug/test builds only): a presented
+        // slot MUST lead with `want_write_headroom()` zero bytes — the
+        // stream tolerates a bare payload via its Split fallback, which
+        // would silently mask the lost contiguity. `None` and empty
+        // slots are the slot protocol's legal early-out shapes, not
+        // violations.
+        let headroom = self.stream.want_write_headroom();
+        debug_assert!(
+            bytes.as_ref().is_none_or(|b| {
+                b.is_empty() || (b.len() >= headroom && b[..headroom].iter().all(|v| *v == 0))
+            }),
+            "WriteBytes slot arrived without the reserved zeroed headroom \
+             prefix — callers must reserve want_write_headroom() bytes; \
+             the stream's Split fallback masks the perf loss"
+        );
+        self.get_mut().stream.poll_write_bytes_data(cx, bytes)
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.stream.want_write_headroom()
     }
 }
 
@@ -355,15 +496,18 @@ impl AsyncWrite for AnytlsConn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.stream.poll_write_data(cx, buf)
+        self.get_mut().stream.poll_write_data(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.poll_flush_data(cx)
+        self.get_mut().stream.poll_flush_data(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.poll_shutdown_data(cx)
+        if let Some(pooled) = self.pooled.lock().as_mut() {
+            return pooled.poll_shutdown(cx);
+        }
+        self.get_mut().stream.poll_shutdown_data(cx)
     }
 }
 
@@ -388,18 +532,23 @@ impl Drop for AnytlsConn {
         // exists; acceptable because conns are dropped on runtime tasks.
         if self.session_owned {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let session = Arc::clone(&self.session);
-                handle.spawn(async move {
-                    if let Err(e) = session.close().await {
-                        tracing::debug!("anytls: owned session close failed: {e}");
-                    }
-                });
+                if let Some(session) = self.session.take() {
+                    handle.spawn(async move {
+                        if let Err(e) = session.close().await {
+                            tracing::debug!("anytls: owned session close failed: {e}");
+                        }
+                    });
+                }
             }
         }
     }
 }
 
-impl ProxyConn for AnytlsConn {}
+impl ProxyConn for AnytlsConn {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        Some(self)
+    }
+}
 
 // ─── udp-over-tcp v2 (sing-box `uot`) ────────────────────────────────────────
 //
@@ -491,8 +640,10 @@ fn encode_uot_request(metadata: &Metadata) -> Vec<u8> {
 /// plain per-datagram frames.
 struct AnytlsPacketConn {
     stream: Arc<AnytlsStream>,
-    // See `AnytlsConn::session`.
-    _session: Arc<Session>,
+    /// Owned/test keep-alive only. Pooled path stores `None` so this
+    /// conn cannot retain a Session that bypasses exclusive checkout.
+    _session: Option<Arc<Session>>,
+    pooled: Mutex<Option<PooledStream>>,
     /// Set once a frame read is torn by cancellation or error — the
     /// stream's framing is then unrecoverable, so every later packet op must fail
     /// fast rather than misdeliver (issue #514).
@@ -504,6 +655,7 @@ struct AnytlsPacketConn {
 }
 
 impl AnytlsPacketConn {
+    #[cfg(test)]
     fn new(
         stream: Arc<AnytlsStream>,
         session: Arc<Session>,
@@ -511,7 +663,18 @@ impl AnytlsPacketConn {
     ) -> Self {
         Self {
             stream,
-            _session: session,
+            _session: Some(session),
+            pooled: Mutex::new(None),
+            poisoned: std::sync::atomic::AtomicBool::new(false),
+            write_target,
+        }
+    }
+
+    fn from_pooled(pooled: PooledStream, write_target: Option<(smol_str::SmolStr, u16)>) -> Self {
+        Self {
+            stream: Arc::clone(pooled.stream()),
+            _session: None,
+            pooled: Mutex::new(Some(pooled)),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             write_target,
         }
@@ -521,6 +684,10 @@ impl AnytlsPacketConn {
     /// release the server's UDP socket and the session's stream-map entry
     /// without tearing down the pooled session.
     fn fin_stream(&self) {
+        if let Some(mut pooled) = self.pooled.lock().take() {
+            pooled.start_close();
+            return;
+        }
         self.stream.close();
     }
 }
@@ -529,7 +696,7 @@ impl AnytlsPacketConn {
 impl ProxyPacketConn for AnytlsPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         crate::check_not_desynced(&self.poisoned)?;
-        let mut reader = self.stream.reader().lock().await;
+        let mut reader = self.stream.read_guard().await;
         // Re-check post-lock: a read parked behind a cancelled mid-frame
         // read must not consume the torn remainder.
         crate::check_not_desynced(&self.poisoned)?;
@@ -539,7 +706,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
         // happens-before edge it needs.
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
 
-        let addr = read_uot_addr(&mut *reader).await?;
+        let addr = read_uot_addr(&mut reader).await?;
 
         let mut len_bytes = [0u8; 2];
         reader
@@ -636,9 +803,14 @@ impl Drop for AnytlsPacketConn {
 /// an IP literal is verified against the certificate's `iPAddress` SAN and
 /// (per RFC 6066 §3) not sent as SNI — `TlsLayer` handles both.
 fn normalize_server_name(value: &str) -> std::result::Result<String, String> {
+    normalize_name(value, "SNI")
+}
+
+/// [`normalize_server_name`] with the field named in the error.
+fn normalize_name(value: &str, field: &str) -> std::result::Result<String, String> {
     let normalized = value.trim().trim_start_matches('[').trim_end_matches(']');
     if normalized.is_empty() {
-        return Err("SNI cannot be empty".to_string());
+        return Err(format!("{field} cannot be empty"));
     }
     Ok(normalized.to_string())
 }
@@ -665,13 +837,53 @@ impl TlsConnect for MeowTlsConnect {
             Ok(Box::new(stream) as Box<dyn AsyncStream>)
         })
     }
+
+    /// The `dialer-proxy` leg of the same hook: the client's transport
+    /// dialer already connected the stream (through the front proxy), so
+    /// the identical `TlsLayer` handshake runs over it — the exact path
+    /// `connect_over` proves on a relay-supplied stream.
+    fn connect_stream(&self, stream: Box<dyn SyncStream>) -> TlsConnectFuture<'_> {
+        Box::pin(async move {
+            let stream = self
+                .layer
+                .connect(Box::new(stream))
+                .await
+                .map_err(|e| match e {
+                    meow_transport::TransportError::Io(e) => anytls_rs::AnyTlsError::Io(e),
+                    other => anytls_rs::AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
+                })?;
+            Ok(Box::new(stream) as Box<dyn AsyncStream>)
+        })
+    }
+}
+
+/// Bridges the injected `dialer-proxy`
+/// [`TcpDialer`](crate::dialer::TcpDialer) into the vendored client's
+/// per-client `TransportDialer` hook: its `dial` already returns
+/// `Box<dyn meow_transport::Stream>`, which satisfies `SyncStream` (that
+/// stream contract requires `Send + Sync + Unpin`), so the bridge is a
+/// pure repackage — no wrapper stream to frame or downcast through.
+///
+/// `internal` stays `false`: an AnyTLS session is the outbound's shared
+/// long-lived transport — it multiplexes whichever streams the pool hands
+/// it, so its establishment is user-traffic plumbing, not housekeeping
+/// (the front group's usage accounting treats it as the outbound's own).
+struct ChainedTransportDialer(Arc<dyn crate::dialer::TcpDialer>);
+
+impl anytls_rs::TransportDialer for ChainedTransportDialer {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> anytls_rs::TransportDialFuture<'a> {
+        Box::pin(async move {
+            let stream = self.0.dial(host, port, false).await?;
+            Ok(Box::new(stream) as Box<dyn SyncStream>)
+        })
+    }
 }
 
 // ─── meow_common ⇄ anytls_rs protector bridge ────────────────────────────────
 //
 // `anytls_rs` can't depend on `meow_common` (or vice-versa), so each ships
 // its own outbound-socket hook registries. These bridges — installed exactly
-// once via the `Once` guard inside `AnytlsAdapter::new` — re-publish
+// once via the `Once` guard reached from `AnytlsAdapter::build` — re-publish
 // meow_common's hooks into the `anytls-rs` registries:
 //
 // - `TcpDialer` (all targets): routes the client-side session dial through
@@ -708,7 +920,7 @@ fn install_anytls_bridges() {
         }
         anytls_rs::set_tcp_dialer(Arc::new(DialBridge));
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
         {
             struct Bridge;
             impl anytls_rs::SocketProtector for Bridge {
@@ -729,10 +941,88 @@ fn install_anytls_bridges() {
 mod tests {
     use super::*;
     use crate::uot::UOT_ATYP_IPV4;
-    use anytls_rs::protocol::Command;
+    use anytls_rs::protocol::{Command, HEADER_OVERHEAD_SIZE};
     use meow_common::Network;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    #[test]
+    fn tls_options_absent_keep_legacy_defaults() {
+        let cfg = AnytlsTlsOptions {
+            skip_cert_verify: true,
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap();
+        assert_eq!(cfg.sni.as_deref(), Some("example.com"));
+        assert!(cfg.skip_cert_verify, "no pin/name: skip-cert-verify kept");
+        assert!(cfg.cert_pin.is_none());
+        assert!(cfg.verify_name.is_none());
+        assert!(cfg.fingerprint.is_none());
+        assert!(cfg.alpn.is_empty());
+    }
+
+    #[test]
+    fn tls_options_pin_and_name_override_skip_cert_verify() {
+        let pin = "AB:".repeat(32);
+        let cfg = AnytlsTlsOptions {
+            skip_cert_verify: true,
+            fingerprint: Some(pin[..95].to_string()),
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap();
+        assert_eq!(cfg.cert_pin, Some([0xab; 32]));
+        assert!(!cfg.skip_cert_verify, "a pin must not be bypassed");
+
+        let cfg = AnytlsTlsOptions {
+            skip_cert_verify: true,
+            name_cert_verify: Some("real.example.com".into()),
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap();
+        assert_eq!(cfg.verify_name.as_deref(), Some("real.example.com"));
+        assert!(
+            !cfg.skip_cert_verify,
+            "name-cert-verify forces verification"
+        );
+    }
+
+    #[test]
+    fn tls_options_reject_bad_values_and_normalize_profile() {
+        for bad in ["chrome", "zz", "  "] {
+            let err = AnytlsTlsOptions {
+                fingerprint: Some(bad.into()),
+                ..Default::default()
+            }
+            .tls_config("n", "example.com")
+            .unwrap_err();
+            assert!(err.contains("fingerprint"), "{bad:?}: {err}");
+        }
+        let err = AnytlsTlsOptions {
+            name_cert_verify: Some(" ".into()),
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap_err();
+        assert!(err.contains("name-cert-verify"), "{err}");
+
+        let cfg = AnytlsTlsOptions {
+            client_fingerprint: Some(" Chrome ".into()),
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap();
+        assert_eq!(cfg.fingerprint.as_deref(), Some("chrome"));
+        let cfg = AnytlsTlsOptions {
+            client_fingerprint: Some("NONE".into()),
+            ..Default::default()
+        }
+        .tls_config("n", "example.com")
+        .unwrap();
+        assert!(cfg.fingerprint.is_none());
+    }
 
     async fn test_session() -> (Arc<Session>, DuplexStream) {
         let (io, peer) = tokio::io::duplex(64);
@@ -855,6 +1145,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owned_session_drop_closes_the_transport() {
+        let (session, mut peer) = test_session().await;
+        let (stream, _) = session.open_stream().await.unwrap();
+        assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
+        let conn = AnytlsConn::new_owned(stream, Arc::clone(&session));
+        drop(conn);
+        let mut drained = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), peer.read_to_end(&mut drained))
+            .await
+            .expect("session_owned Drop must close the transport")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn udp_data_and_fin_use_the_stream_writer_fifo() {
         let (session, mut peer) = test_session().await;
         let (stream, _) = session.open_stream().await.unwrap();
@@ -869,15 +1173,118 @@ mod tests {
         assert_eq!((cmd, stream_id), (Command::Push, id));
         // One datagram is one frame: uot addr + u16 length + payload, with no
         // request prefix — in production the request was already flushed by
-        // `create_proxy_stream_with_payload` before the SYNACK wait
-        // (issue #535); this harness builds the conn directly so no request
-        // exists on the wire here at all.
+        // `create_proxy_stream_with_payload` before the stream is handed
+        // back (issue #535); this harness builds the conn directly so no
+        // request exists on the wire here at all.
         assert_eq!(
             data,
             [UOT_ATYP_IPV4, 192, 0, 2, 2, 0, 53, 0, 3, b'u', b'd', b'p']
         );
         assert_eq!(wire_frame(&mut peer).await, (Command::Fin, id, vec![]));
         session.close().await.unwrap();
+    }
+
+    struct PacketPoolDialer {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct PacketPlainTls;
+
+    impl TlsConnect for PacketPlainTls {
+        fn connect(&self, _tcp: TcpStream) -> TlsConnectFuture<'_> {
+            Box::pin(async {
+                Err(anytls_rs::AnyTlsError::Protocol(
+                    "PlainTls: TcpStream path must not be reached".into(),
+                ))
+            })
+        }
+
+        fn connect_stream(&self, stream: Box<dyn SyncStream>) -> TlsConnectFuture<'_> {
+            Box::pin(async move { Ok(Box::new(stream) as Box<dyn AsyncStream>) })
+        }
+    }
+
+    impl anytls_rs::TransportDialer for PacketPoolDialer {
+        fn dial<'a>(&'a self, host: &'a str, port: u16) -> anytls_rs::TransportDialFuture<'a> {
+            Box::pin(async move {
+                assert_eq!((host, port), ("anytls.test", 443));
+                self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (client_half, peer_half) = tokio::io::duplex(64 * 1024);
+                let (mut peer_read, peer_write) = tokio::io::split(peer_half);
+                tokio::spawn(async move {
+                    let _peer_write = peer_write;
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut peer_read, &mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+                Ok(Box::new(client_half) as Box<dyn SyncStream>)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_from_pooled_drop_returns_session_without_redial() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = AnytlsClient::new(
+            "password",
+            "anytls.test:443".to_string(),
+            Arc::new(PacketPlainTls),
+            PaddingFactory::default(),
+        );
+        client.set_transport_dialer(Arc::new(PacketPoolDialer {
+            dials: Arc::clone(&dials),
+        }));
+        let metadata = metadata_for("192.0.2.2", Some("192.0.2.2".parse().unwrap()), 53);
+        let pooled = client
+            .create_proxy_stream_with_payload(
+                (UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0),
+                Some(Bytes::from(encode_uot_request(&metadata))),
+            )
+            .await
+            .unwrap();
+        let conn = AnytlsPacketConn::from_pooled(pooled, None);
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client.session_pool_counts().0 == 1 && client.session_pool_counts().1 == 1 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("packet Drop must return the session to idle");
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let pooled = client
+            .create_proxy_stream_with_payload(
+                (UDP_OVER_TCP_MAGIC_ADDR.to_string(), 0),
+                Some(Bytes::from(encode_uot_request(&metadata))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second UoT open must reuse the idle session"
+        );
+        assert_eq!(client.session_pool_counts().0, 1);
+        assert_eq!(client.session_pool_counts().1, 0);
+        drop(AnytlsPacketConn::from_pooled(pooled, None));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client.session_pool_counts().0 == 1 && client.session_pool_counts().1 == 1 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second packet Drop must return the same session");
     }
 
     /// Push one data frame into the session from the peer end.
@@ -1254,5 +1661,168 @@ mod tests {
     fn request_falls_back_to_unspecified_without_address() {
         let empty = encode_uot_request(&metadata_for("", None, 1234));
         assert_eq!(empty, vec![0, SOCKS5_ATYP_IPV4, 0, 0, 0, 0, 0x04, 0xd2]);
+    }
+
+    /// `poll_write_bytes_data` slots carrying the 7-byte headroom contract
+    /// must produce wire Push payloads byte-identical to the caller's
+    /// payload — a single stray 0x00 means the headroom prefix leaked
+    /// onto the wire.
+    #[tokio::test]
+    async fn write_bytes_headroom_wire_payload_is_exact() {
+        use std::future::poll_fn;
+
+        let (io, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(anytls_rs::session::Session::new_client(
+            reader,
+            writer,
+            PaddingFactory::default().into_shared(),
+            None,
+        ));
+        let worker = Arc::clone(&session);
+        tokio::spawn(async move { worker.process_stream_data().await });
+        let (stream, _ack) = session.open_stream().await.unwrap();
+        let mut io = StreamIo::new(Arc::clone(&stream));
+        let _ = wire_frame(&mut peer).await; // SYN
+
+        let total = 512 * 1024usize;
+        let mut sent = 0usize;
+        while sent < total {
+            let mut slot = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + 65536);
+            slot.extend_from_slice(&[0u8; HEADER_OVERHEAD_SIZE]);
+            let n = (total - sent).min(65536 - HEADER_OVERHEAD_SIZE);
+            slot.extend_from_slice(&vec![0x41u8; n]);
+            sent += n;
+            let mut opt = Some(slot);
+            poll_fn(|cx| io.poll_write_bytes_data(cx, &mut opt))
+                .await
+                .unwrap();
+            assert!(opt.is_none(), "slot must be fully drained at <=4MiB");
+        }
+        poll_fn(|cx| io.poll_flush_data(cx)).await.unwrap();
+        drop(stream);
+        session.close().await.unwrap();
+
+        // Decode every wire frame; every Push payload byte must be 0x41.
+        let mut pushes = 0usize;
+        loop {
+            let mut header = [0u8; HEADER_OVERHEAD_SIZE];
+            match tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut header)).await {
+                Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(_)) => {}
+            }
+            let cmd = header[0];
+            let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+            let mut data = vec![0u8; len];
+            peer.read_exact(&mut data).await.unwrap();
+            if cmd == Command::Push as u8 {
+                pushes += 1;
+                assert!(
+                    data.iter().all(|&b| b == 0x41),
+                    "Push frame #{pushes} (len={len}) contains non-0x41 bytes: {:02x?}",
+                    &data[..data.len().min(32)]
+                );
+            }
+        }
+        assert!(pushes > 0, "expected Push frames on the wire");
+    }
+
+    /// Session-writer stress: 4 streams × 1 MiB headroom slots against a
+    /// slow transport (permit contention + batch drains). The peer decodes
+    /// every frame — Push payloads must stay pure 0x41 end to end.
+    struct NonVectored<W>(W);
+    impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for NonVectored<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_bytes_backpressure_payload_is_exact() {
+        use std::future::poll_fn;
+        let (io, mut peer) = tokio::io::duplex(8 * 1024);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(anytls_rs::session::Session::new_client(
+            reader,
+            Box::new(NonVectored(writer)) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+            PaddingFactory::default().into_shared(),
+            None,
+        ));
+        let worker = Arc::clone(&session);
+        tokio::spawn(async move { worker.process_stream_data().await });
+
+        // 慢速解码对端：按帧读并校验 payload 纯度
+        let verifier = tokio::spawn(async move {
+            let mut bad = 0usize;
+            let mut pushes = 0usize;
+            let mut payload_total = 0usize;
+            while payload_total < 4 * 1024 * 1024 {
+                let mut header = [0u8; 7];
+                match tokio::time::timeout(Duration::from_secs(30), peer.read_exact(&mut header))
+                    .await
+                {
+                    Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(_)) => {}
+                }
+                let cmd = header[0];
+                let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+                let mut data = vec![0u8; len];
+                peer.read_exact(&mut data).await.unwrap();
+                if cmd == Command::Push as u8 {
+                    pushes += 1;
+                    payload_total += len;
+                    if !data.iter().all(|&b| b == 0x41) {
+                        bad += 1;
+                        let z = data.iter().filter(|&&b| b != 0x41).count();
+                        eprintln!("CORRUPT push len={len} alien={z} head={:02x?}", &data[..16]);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (pushes, bad)
+        });
+
+        let mut feeders = Vec::new();
+        for _ in 0..4 {
+            let s = Arc::clone(&session);
+            feeders.push(tokio::spawn(async move {
+                let (stream, _ack) = s.open_stream().await.unwrap();
+                let mut io = StreamIo::new(Arc::clone(&stream));
+                let mut sent = 0usize;
+                while sent < 1024 * 1024 {
+                    let mut slot = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + 65536);
+                    slot.extend_from_slice(&[0u8; HEADER_OVERHEAD_SIZE]);
+                    let n = (1024 * 1024 - sent).min(65536 - HEADER_OVERHEAD_SIZE);
+                    slot.extend_from_slice(&vec![0x41u8; n]);
+                    sent += n;
+                    let mut opt = Some(slot);
+                    poll_fn(|cx| io.poll_write_bytes_data(cx, &mut opt))
+                        .await
+                        .unwrap();
+                }
+            }));
+        }
+        for f in feeders {
+            f.await.unwrap();
+        }
+        let (pushes, bad) = verifier.await.unwrap();
+        session.close().await.unwrap();
+        assert_eq!(bad, 0, "{bad} corrupt push frames of {pushes}");
     }
 }

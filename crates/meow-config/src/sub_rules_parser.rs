@@ -17,10 +17,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use meow_common::Rule;
 use meow_rules::sub_rule::{SubRuleBlock, SubRuleRule};
+use meow_rules::sub_rule_cond::{parse_cond, SubRuleRef};
 use meow_rules::{ParserContext, RuleSet};
 use tracing::warn;
 
-use crate::rule_parser::parse_one_rule_or_subrule;
+use crate::rule_parser::{
+    diagnostic_source_component, domain_payload_defect, input_excerpt, parse_one_rule_or_subrule,
+    rule_item_error,
+};
 
 /// Resolved sub-rule blocks keyed by name.
 pub type SubRuleBlocks = HashMap<String, SubRuleBlock>;
@@ -35,12 +39,16 @@ pub type SubRuleBlocks = HashMap<String, SubRuleBlock>;
 /// - undefined block reference (Class A per ADR-0002)
 /// - cycle in the reference graph (Class A per ADR-0002)
 ///
-/// Warns (Class B):
+/// Warns (Class B; `strict: true` promotes them to errors like `rules:`):
 /// - empty block (parses successfully but always falls through at match time)
+/// - dead / match-all domain rule payloads inside block bodies — the same
+///   `domain_payload_defect` check `rules:` applies, which previously ran
+///   on top-level lines only (issue #869)
 pub fn parse_sub_rules(
     raw: &HashMap<String, Vec<String>>,
     providers: &HashMap<String, Arc<dyn RuleSet>>,
     ctx: &ParserContext,
+    strict: bool,
 ) -> Result<SubRuleBlocks, anyhow::Error> {
     let references = build_reference_graph(raw)?;
     let order = topo_order_with_cycle_check(raw, &references)?;
@@ -56,13 +64,21 @@ pub fn parse_sub_rules(
             );
         }
         let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
-        for line in raw_rules {
-            let line = line.trim();
+        let source = format!("sub-rules '{}'", diagnostic_source_component(&block_name));
+        for (index, raw_line) in raw_rules.iter().enumerate() {
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let rule = parse_one_rule_or_subrule(line, providers, ctx, &resolved)
-                .map_err(|e| anyhow!("sub-rule '{block_name}': {e}"))?;
+                .map_err(|e| anyhow!(rule_item_error(&source, index, line, e.as_str())))?;
+            if let Some(reason) = domain_payload_defect(rule.as_ref()) {
+                let message = rule_item_error(&source, index, line, reason);
+                if strict {
+                    return Err(anyhow!(message));
+                }
+                warn!("{message}");
+            }
             rules.push(rule);
         }
         resolved.insert(block_name, Arc::new(rules));
@@ -71,21 +87,35 @@ pub fn parse_sub_rules(
 }
 
 /// Build `block_name -> Vec<referenced_block_names>` from raw YAML.
-/// Validates that every `SUB-RULE,<name>` reference points at a defined block.
+/// Validates that every `SUB-RULE` reference — plain or conditional —
+/// points at a defined block. The block name is the graph edge; a
+/// fourth-field fallback target never is (issue #974).
 fn build_reference_graph(
     raw: &HashMap<String, Vec<String>>,
 ) -> Result<HashMap<String, Vec<String>>, anyhow::Error> {
     let mut graph = HashMap::new();
     for (name, lines) in raw {
         let mut refs = Vec::new();
-        for line in lines {
-            if let Some(target) = parse_sub_rule_reference(line) {
-                if !raw.contains_key(&target) {
-                    return Err(anyhow!(
-                        "sub-rule block '{name}' references undefined block '{target}'"
-                    ));
+        let source = format!("sub-rules '{}'", diagnostic_source_component(name));
+        for (index, line) in lines.iter().enumerate() {
+            // A malformed reference head is a hard error here the same
+            // way the body parse below treats it — block bodies have no
+            // lenient arm (issue #974).
+            if let Some(reference) = parse_sub_rule_reference(line)
+                .map_err(|e| anyhow!(rule_item_error(&source, index, line, e.as_str())))?
+            {
+                if !raw.contains_key(&reference.name) {
+                    return Err(anyhow!(rule_item_error(
+                        &source,
+                        index,
+                        line,
+                        &format!(
+                            "references undefined sub-rule block '{}'",
+                            input_excerpt(&reference.name)
+                        ),
+                    )));
                 }
-                refs.push(target);
+                refs.push(reference.name);
             }
         }
         graph.insert(name.clone(), refs);
@@ -93,33 +123,52 @@ fn build_reference_graph(
     Ok(graph)
 }
 
-/// Extract the target block name from a `SUB-RULE,NAME` line, if the line is
-/// a SUB-RULE reference. Returns `None` for any other rule type.
+/// Extract the structured reference from a `SUB-RULE` line — the shared
+/// [`meow_rules::sub_rule_cond`] grammar. `Ok(None)` for any other rule
+/// type; `Err` for a malformed head; `Ok(Some)` carries the name (graph
+/// edges), the `(…)` condition text and the optional fallback.
+pub(crate) fn parse_sub_rule_reference(line: &str) -> Result<Option<SubRuleRef>, String> {
+    meow_rules::sub_rule_cond::parse_sub_rule_reference(line)
+}
+
+/// Structural validation for a `sub-rules:` document that must commit
+/// without a successful build — the `PUT /configs?force` verbatim
+/// fallback (issue #974 review). Runs the exact checks the rebuild
+/// performs that do not depend on environment: reference-head grammar,
+/// per-block body grammar (condition leaves included), undefined-block
+/// references inside bodies and from top-level `rules:`, and cycles.
 ///
-/// upstream: `rules/parser.go` SUB-RULE case — two-field form
-/// `SUB-RULE,<block-name>` (upstream also accepts a `(cond)` field that
-/// meow-rs does not implement). Further comma-delimited fields after the
-/// block name are *rejected* at rule-parse time (issue #625); this
-/// extractor still takes the first field so the reference-graph builder
-/// can point the error at the would-be name.
-pub(crate) fn parse_sub_rule_reference(line: &str) -> Option<String> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
+/// Provider *availability* is environment, not shape: `providers` maps
+/// each declared name to a stand-in set so a `(RULE-SET,name)` cond leaf
+/// or a `RULE-SET` body line resolves its name without fetching. A
+/// database-dependent leaf (GEOIP/IP-ASN) likewise only needs the
+/// caller's `ctx` — the API's empty-index context keeps those leaves
+/// structural rather than re-running the geo probe.
+///
+/// Returns the resolved blocks — a top-level `SUB-RULE,(cond),<name>`
+/// line's condition only parses against the built map, so the caller
+/// validating `rules:` needs it (issue #974).
+pub fn check_sub_rules_shape(
+    raw_rules: &[String],
+    sub_rules_map: &HashMap<String, Vec<String>>,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+) -> Result<SubRuleBlocks, anyhow::Error> {
+    let resolved = parse_sub_rules(sub_rules_map, providers, ctx, false)?;
+    // The top-level `rules:` → `sub-rules:` undefined-block gate the
+    // rebuild applies — a verbatim commit must not persist a reference
+    // the next boot hard-fails on.
+    for line in raw_rules {
+        if let Ok(Some(reference)) = parse_sub_rule_reference(line) {
+            if !sub_rules_map.contains_key(&reference.name) {
+                return Err(anyhow!(
+                    "rules: SUB-RULE,{} references undefined sub-rule block",
+                    input_excerpt(&reference.name)
+                ));
+            }
+        }
     }
-    let mut it = line.splitn(2, ',');
-    let ty = it.next()?.trim();
-    if !ty.eq_ignore_ascii_case("SUB-RULE") {
-        return None;
-    }
-    let rest = it.next()?.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    // Trailing comma-separated fields are rejected at rule-parse time
-    // (issue #625); for reference-graph building we only need the first
-    // field to name the would-be target in the undefined-block error.
-    Some(rest.split(',').next()?.trim().to_string())
+    Ok(resolved)
 }
 
 /// DFS-based topological sort with cycle detection.  Returns the order in
@@ -186,16 +235,45 @@ fn topo_order_with_cycle_check(
     Ok(order)
 }
 
-/// Construct a `SubRuleRule` from a resolved block reference. Used by the
-/// top-level `rules:` parser.
+/// Construct a `SubRuleRule` from a resolved block reference — plain,
+/// conditional, or conditional with the MEOW fourth-field fallback
+/// (issue #974). The condition is fully validated here: `parse_cond`'s
+/// grammar and the shared inner-leg exclusion apply identically at every
+/// level the line can appear (top-level `rules:`, block bodies, API
+/// dry-parse). `providers` is the scope `(RULE-SET,name)` cond leaves
+/// resolve against — the same scope logic legs see.
 pub fn build_sub_rule_rule(
-    block_name: &str,
+    reference: &SubRuleRef,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
     resolved: &SubRuleBlocks,
 ) -> Result<Box<dyn Rule>, String> {
     let block = resolved
-        .get(block_name)
-        .ok_or_else(|| format!("sub-rule '{block_name}' not defined"))?;
-    Ok(Box::new(SubRuleRule::new(block_name, Arc::clone(block))))
+        .get(&reference.name)
+        .ok_or_else(|| format!("sub-rule '{}' not defined", input_excerpt(&reference.name)))?;
+    match &reference.cond {
+        None => Ok(Box::new(SubRuleRule::new(
+            &reference.name,
+            Arc::clone(block),
+        ))),
+        Some(cond_text) => {
+            let expr = parse_cond(cond_text).map_err(|e| {
+                format!(
+                    "SUB-RULE,{},{}: {e}",
+                    input_excerpt(cond_text),
+                    input_excerpt(&reference.name)
+                )
+            })?;
+            let cond = expr.build(ctx, providers)?;
+            Ok(Box::new(SubRuleRule::new_conditional(
+                &reference.name,
+                Arc::clone(block),
+                cond,
+                cond_text,
+                reference.fallback.as_deref(),
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -218,38 +296,123 @@ mod tests {
 
     #[test]
     fn parses_sub_rule_reference_line() {
-        assert_eq!(
-            parse_sub_rule_reference("SUB-RULE,LOCAL"),
-            Some("LOCAL".into())
-        );
-        assert_eq!(
-            parse_sub_rule_reference("  sub-rule , FOO  "),
-            Some("FOO".into())
-        );
-        assert_eq!(parse_sub_rule_reference("DOMAIN,example.com,DIRECT"), None);
-        assert_eq!(parse_sub_rule_reference(""), None);
-        assert_eq!(parse_sub_rule_reference("# SUB-RULE,X"), None);
-        assert_eq!(parse_sub_rule_reference("SUB-RULE"), None);
-        assert_eq!(parse_sub_rule_reference("SUB-RULE,"), None);
+        let plain = parse_sub_rule_reference("SUB-RULE,LOCAL").unwrap().unwrap();
+        assert_eq!(plain.name, "LOCAL");
+        assert!(plain.cond.is_none() && plain.fallback.is_none());
+
+        let spaced = parse_sub_rule_reference("  sub-rule , FOO  ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(spaced.name, "FOO");
+
+        // Conditional forms: the block name is the graph edge; the
+        // fourth field never is (issue #974).
+        let cond = parse_sub_rule_reference("SUB-RULE,(DOMAIN-SUFFIX,x),blk,T")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cond.name, "blk");
+        assert_eq!(cond.cond.as_deref(), Some("(DOMAIN-SUFFIX,x)"));
+        assert_eq!(cond.fallback.as_deref(), Some("T"));
+
+        assert!(parse_sub_rule_reference("DOMAIN,example.com,DIRECT")
+            .unwrap()
+            .is_none());
+        assert!(parse_sub_rule_reference("").unwrap().is_none());
+        assert!(parse_sub_rule_reference("# SUB-RULE,X").unwrap().is_none());
+        assert!(parse_sub_rule_reference("SUB-RULE").unwrap().is_none());
+        // A malformed head is an error, not a silent non-reference.
+        assert!(parse_sub_rule_reference("SUB-RULE,").is_err());
+        assert!(parse_sub_rule_reference("SUB-RULE,name,junk").is_err());
+        assert!(parse_sub_rule_reference("SUB-RULE,(DOMAIN,x").is_err());
     }
 
     #[test]
     fn sub_rule_trailing_fields_rejected_inside_block_body() {
         // `a` is defined so the reference graph succeeds and the body
         // parse itself must surface the trailing-field error (fatal —
-        // block bodies have no lenient arm).
+        // block bodies have no lenient arm). The malformed head errors
+        // out at graph build — same hard-error outcome.
         let raw_map = raw(&[
             ("a", &["DOMAIN-SUFFIX,x.test,DIRECT"]),
             ("b", &["SUB-RULE,a,junk"]),
         ]);
         let providers = HashMap::new();
-        let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default())
+        let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), false)
             .err()
             .expect("SUB-RULE,a,junk inside a block body must fail");
         assert!(
             err.to_string().contains("trailing"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Issue #974 — a conditional reference's *name* is the graph edge;
+    /// the fallback target never is, and forward references are allowed.
+    #[test]
+    fn conditional_reference_edges_and_forward_refs() {
+        let raw_map = raw(&[
+            ("b", &["SUB-RULE,(DOMAIN,x),fwd,T", "DOMAIN,y,DIRECT"]),
+            (
+                "fwd",
+                &["SUB-RULE,(DOMAIN,j),leaf,REJECT", "DOMAIN,z,DIRECT"],
+            ),
+            ("leaf", &["DOMAIN,w,DIRECT"]),
+        ]);
+        // `fwd` is referenced before its declaration — allowed. The
+        // fallback names `T`/`REJECT` are targets, not edges, so no
+        // "undefined block" error may fire on them.
+        let providers = HashMap::new();
+        let resolved = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), false)
+            .expect("conditional references with fallback must resolve");
+        assert_eq!(resolved.len(), 3);
+
+        // A cond pointing at an undefined block still hard-errors.
+        let bad = raw(&[("a", &["SUB-RULE,(DOMAIN,x),missing,T"])]);
+        let err = parse_sub_rules(&bad, &providers, &ParserContext::default(), false)
+            .err()
+            .expect("conditional reference to undefined block must fail");
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        // A cycle through conditional edges is still a cycle.
+        let cyc = raw(&[
+            ("a", &["SUB-RULE,(DOMAIN,x),b"]),
+            ("b", &["SUB-RULE,(DOMAIN,y),a,T"]),
+        ]);
+        let err = parse_sub_rules(&cyc, &providers, &ParserContext::default(), false)
+            .err()
+            .expect("conditional cycle must fail");
+        assert!(err.to_string().contains("cycle"), "{err}");
+    }
+
+    /// Dead and match-all domain payloads inside a block body are flagged
+    /// by the same `domain_payload_defect` pass `rules:` uses (issue
+    /// #869): lenient keeps the block and warns, strict fails the load.
+    #[test]
+    fn domain_payload_defects_inside_block_warn_lenient_error_strict() {
+        use crate::test_support::WarnCapture;
+        let providers = HashMap::new();
+        for (line, needle) in [
+            ("DOMAIN,x.com.,DIRECT", "dead domain payload"),
+            ("DOMAIN-KEYWORD,,DIRECT", "matches every flow"),
+        ] {
+            let raw_map = raw(&[("a", &[line])]);
+            let cap = WarnCapture::start();
+            let block = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), false)
+                .expect("lenient mode keeps the defective payload");
+            let warns = cap.take();
+            assert_eq!(block["a"].len(), 1, "{line}");
+            assert!(
+                warns.contains(needle) && warns.contains("sub-rules 'a'"),
+                "{line}: the lenient warning must name the defect and block, got: {warns}"
+            );
+            let err = parse_sub_rules(&raw_map, &providers, &ParserContext::default(), true)
+                .err()
+                .unwrap_or_else(|| panic!("strict mode must reject {line:?}"));
+            assert!(
+                err.to_string().contains(needle) && err.to_string().contains("sub-rules 'a'"),
+                "{line}: unexpected error {err}"
+            );
+        }
     }
 
     #[test]
@@ -345,5 +508,75 @@ mod tests {
         let err = build_reference_graph(&raw_map).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("MISSING"), "unexpected: {msg}");
+    }
+
+    /// Issue #1062 review: a pathological undefined block name must not
+    /// push the explanatory suffix out of the admission diagnostic. The
+    /// input echo is excerpted and marked at its site; the item preview
+    /// is separately bounded by `rule_item_error`.
+    #[test]
+    fn undefined_block_echo_stays_bounded_and_keeps_suffix() {
+        let huge = "x".repeat(2100);
+        let line = format!("SUB-RULE,{huge}");
+        let err = crate::rule_parser::parse_rules(
+            std::slice::from_ref(&line),
+            &ParserContext::default(),
+            true,
+        )
+        .err()
+        .expect("an undefined sub-rule block must reject");
+        let msg = err.to_string();
+        assert!(msg.len() < 1024, "bounded output, got {} bytes", msg.len());
+        assert!(
+            msg.contains("not defined"),
+            "the explanatory suffix survives: {msg}"
+        );
+        assert!(msg.contains('…'), "the input echo is marked: {msg}");
+        assert!(!msg.contains(&huge), "the full input is never echoed");
+
+        // The graph-validation wording gets the same discipline.
+        let raw_map = HashMap::from([("A".to_string(), vec![line])]);
+        let err = parse_sub_rules(&raw_map, &HashMap::new(), &ParserContext::default(), false)
+            .err()
+            .expect("the graph rejects an undefined reference");
+        let msg = err.to_string();
+        assert!(msg.len() < 1024, "bounded output, got {} bytes", msg.len());
+        assert!(
+            msg.contains("references undefined sub-rule block"),
+            "the explanatory suffix survives: {msg}"
+        );
+        assert!(msg.contains('…'), "the input echo is marked: {msg}");
+    }
+
+    /// The conditional-reference wrapper echoes the operator's condition
+    /// and block name through the same excerpt discipline; nested grammar
+    /// errors stay bounded as well.
+    #[test]
+    fn conditional_error_echo_stays_bounded() {
+        let huge_cond = format!("(({}))", "x".repeat(2100));
+        let reference = SubRuleRef {
+            name: "blk".to_string(),
+            cond: Some(huge_cond.clone()),
+            fallback: None,
+        };
+        let resolved = HashMap::from([("blk".to_string(), Arc::new(Vec::new()))]);
+        let err = build_sub_rule_rule(
+            &reference,
+            &HashMap::new(),
+            &ParserContext::default(),
+            &resolved,
+        )
+        .err()
+        .expect("a malformed condition must reject");
+        assert!(err.len() < 1024, "bounded output, got {} bytes", err.len());
+        assert!(
+            err.contains("SUB-RULE condition"),
+            "the underlying grammar error survives: {err}"
+        );
+        assert!(err.contains('…'), "the condition echo is marked: {err}");
+        assert!(
+            !err.contains(&huge_cond),
+            "the full condition is never echoed"
+        );
     }
 }

@@ -41,7 +41,7 @@ async fn counting_listener() -> (SocketAddr, Arc<AtomicUsize>) {
 /// `A` chains through the leaf proxy `B`; `C` chains through the group `G2`
 /// (which holds `B`); `G` is a select group over `A`.
 fn config(port_a: u16, port_b: u16, port_c: u16) -> RawConfig {
-    serde_yaml::from_str(&format!(
+    serde_saphyr::from_str(&format!(
         r#"
 mixed-port: 17890
 mode: rule
@@ -196,7 +196,7 @@ fn group_dialer_routing_back_is_a_config_error() {
         // auto-created all-members one.
         ("GLOBAL", "  - name: GLOBAL\n    type: select\n    proxies: [ghost-node]"),
     ] {
-        let raw: RawConfig = serde_yaml::from_str(&format!(
+        let raw: RawConfig = serde_saphyr::from_str(&format!(
             r#"
 mixed-port: 17890
 proxies:
@@ -233,7 +233,7 @@ rules:
 /// must fail at build time rather than on the first dial.
 #[test]
 fn dialer_to_unbuilt_group_is_a_config_error() {
-    let raw: RawConfig = serde_yaml::from_str(
+    let raw: RawConfig = serde_saphyr::from_str(
         r#"
 mixed-port: 17890
 proxies:
@@ -272,7 +272,7 @@ async fn provider_fetch_through_chained_download_proxy_resolves() {
     let (server_b, b_accepts) = counting_listener().await;
     let (server_a, _a_accepts) = counting_listener().await;
 
-    let raw: RawConfig = serde_yaml::from_str(&format!(
+    let raw: RawConfig = serde_saphyr::from_str(&format!(
         r#"
 mixed-port: 17890
 proxies:
@@ -318,7 +318,7 @@ rules:
 /// group keeps no chain verdicts.
 #[test]
 fn an_automatic_dialer_group_is_seeded_with_its_chains() {
-    let raw: RawConfig = serde_yaml::from_str(
+    let raw: RawConfig = serde_saphyr::from_str(
         r#"
 mixed-port: 17890
 proxies:
@@ -365,4 +365,224 @@ rules:
         )]
     );
     assert!(proxies["pick"].chain_health().is_none());
+}
+
+/// The traffic ledger files a chained outbound's flow under the member that
+/// carries its hop too, so every outbound names that member before any dial:
+/// one with the dialer injected (`daniel`, `tw`) and one behind the relay
+/// wrapper (`relay`, a type that cannot take it). A group names none (the
+/// tunnel asks its leaf), nor does an outbound without a `dialer-proxy`.
+#[test]
+fn a_chained_outbound_names_the_member_that_carries_its_hop() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mixed-port: 17890
+proxies:
+  - name: daniel
+    type: trojan
+    server: snell.example.com
+    port: 8443
+    password: ledger-via
+    dialer-proxy: fast
+  - name: tw
+    type: trojan
+    server: 203.0.113.7
+    port: 443
+    password: ledger-via
+    dialer-proxy: HK-02
+  - name: relay
+    type: direct
+    dialer-proxy: fast
+  - name: HK-01
+    type: trojan
+    server: 127.0.0.1
+    port: 1
+    password: ledger-via
+  - name: HK-02
+    type: trojan
+    server: 127.0.0.1
+    port: 2
+    password: ledger-via
+proxy-groups:
+  - name: fast
+    type: select
+    proxies: [HK-01, HK-02]
+  - name: Proxy
+    type: select
+    proxies: [daniel]
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let meow_config::RebuildResult {
+        proxies,
+        dialer_registry,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).expect("rebuild ok");
+    let metadata = Metadata {
+        network: Network::Tcp,
+        host: "example.com".into(),
+        dst_port: 443,
+        ..Default::default()
+    };
+    let hop = |name: &str| {
+        proxies[name]
+            .dialer_hop(&metadata)
+            .map(|hop| hop.name().to_owned())
+    };
+    assert_eq!(hop("daniel").as_deref(), Some("HK-01"));
+    assert_eq!(hop("tw").as_deref(), Some("HK-02"));
+    assert_eq!(hop("relay").as_deref(), Some("HK-01"));
+    assert_eq!(hop("Proxy"), None);
+    assert_eq!(hop("HK-01"), None);
+    drop(dialer_registry);
+}
+
+/// A load-balance front picks a UDP hop among its UDP-capable members only,
+/// so the member an outbound names is picked on the network its hop to the
+/// server takes for the flow: a plain SS or SOCKS5 UDP flow goes as
+/// datagrams, kcptun sends even TCP flows as KCP datagrams, and UDP over
+/// TCP (Trojan) or over a mux session stays on TCP.
+#[test]
+fn a_chained_outbound_names_its_hop_on_the_network_it_takes() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+mixed-port: 17890
+proxies:
+  - {name: ss-plain, type: ss, server: 192.0.2.10, port: 8388, cipher: aes-128-gcm, password: ledger-via, udp: true, dialer-proxy: lb}
+  - {name: ss-kcptun, type: ss, server: 192.0.2.11, port: 8388, cipher: aes-256-gcm, password: ledger-via, udp: true, plugin: kcptun, plugin-opts: {crypt: salsa20, mode: fast3}, dialer-proxy: lb}
+  - {name: ss-smux, type: ss, server: 192.0.2.12, port: 8388, cipher: aes-128-gcm, password: ledger-via, udp: true, smux: {enabled: true}, dialer-proxy: lb}
+  - {name: trojan-uot, type: trojan, server: 192.0.2.13, port: 443, password: ledger-via, udp: true, dialer-proxy: lb}
+  - {name: socks, type: socks5, server: 192.0.2.14, port: 1080, udp: true, dialer-proxy: lb}
+  - {name: HK-TCP, type: trojan, server: 127.0.0.1, port: 1, password: ledger-via, udp: false}
+  - {name: HK-UDP, type: trojan, server: 127.0.0.1, port: 2, password: ledger-via, udp: true}
+proxy-groups:
+  - {name: lb, type: load-balance, strategy: round-robin, proxies: [HK-TCP, HK-UDP]}
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let meow_config::RebuildResult {
+        proxies,
+        dialer_registry,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).expect("rebuild ok");
+    let hop = |name: &str, network: Network| {
+        let metadata = Metadata {
+            network,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        proxies[name]
+            .dialer_hop(&metadata)
+            .unwrap_or_else(|| panic!("{name} names no hop"))
+            .name()
+            .to_owned()
+    };
+    for (name, tcp, udp) in [
+        ("ss-plain", "HK-TCP", "HK-UDP"),
+        ("ss-kcptun", "HK-UDP", "HK-UDP"),
+        ("ss-smux", "HK-TCP", "HK-TCP"),
+        ("trojan-uot", "HK-TCP", "HK-TCP"),
+        ("socks", "HK-TCP", "HK-UDP"),
+    ] {
+        assert_eq!(hop(name, Network::Tcp), tcp, "{name} over TCP");
+        assert_eq!(hop(name, Network::Udp), udp, "{name} over UDP");
+    }
+    drop(dialer_registry);
+}
+
+/// Hysteria2's hop to its server is a QUIC/UDP association even for a TCP
+/// flow, so its `dialer-proxy` front must resolve a UDP hop on every
+/// connection class — and its hopping knobs (`ports`, `hop-interval`)
+/// warn-and-clear beside the chain instead of erroring, since a connected
+/// front association has no second port to hop to.
+#[cfg(feature = "hysteria2")]
+#[test]
+fn hysteria2_chains_over_udp_on_every_flow() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+proxies:
+  - {name: hy2, type: hysteria2, server: 192.0.2.30, port: 443, ports: '443,8443', hop-interval: 10-30, password: quic-hop, dialer-proxy: lb}
+  - {name: HK-TCP, type: trojan, server: 127.0.0.1, port: 1, password: quic-hop, udp: false}
+  - {name: HK-UDP, type: trojan, server: 127.0.0.1, port: 2, password: quic-hop, udp: true}
+proxy-groups:
+  - {name: lb, type: load-balance, strategy: round-robin, proxies: [HK-TCP, HK-UDP]}
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let meow_config::RebuildResult {
+        proxies,
+        dialer_registry,
+        ..
+    } = meow_config::rebuild_from_raw(&raw)
+        .expect("hopping fields under dialer-proxy must warn, not error");
+    for network in [Network::Tcp, Network::Udp] {
+        let metadata = Metadata {
+            network,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(
+            proxies["hy2"]
+                .dialer_hop(&metadata)
+                .unwrap_or_else(|| panic!("hy2 names no hop over {network:?}"))
+                .name(),
+            "HK-UDP",
+            "hy2's whole hop is UDP-shaped, {network:?} flow included"
+        );
+    }
+    drop(dialer_registry);
+}
+
+/// The TrustTunnel `quic: true` transport is the same shape: HTTP/3
+/// carries its whole server hop as QUIC datagrams, so the front's hop is
+/// UDP on TCP flows too. An H2 (`quic` absent) node still chains over TCP.
+#[cfg(feature = "trusttunnel-h3")]
+#[test]
+fn trusttunnel_h3_chains_over_udp_on_every_flow() {
+    let raw: RawConfig = serde_saphyr::from_str(
+        r#"
+proxies:
+  - {name: tt-h3, type: trusttunnel, server: 192.0.2.40, port: 443, username: u, password: quic-hop, quic: true, dialer-proxy: lb}
+  - {name: tt-h2, type: trusttunnel, server: 192.0.2.41, port: 443, username: u, password: quic-hop, dialer-proxy: lb}
+  - {name: HK-TCP, type: trojan, server: 127.0.0.1, port: 1, password: quic-hop, udp: false}
+  - {name: HK-UDP, type: trojan, server: 127.0.0.1, port: 2, password: quic-hop, udp: true}
+proxy-groups:
+  - {name: lb, type: load-balance, strategy: round-robin, proxies: [HK-TCP, HK-UDP]}
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let meow_config::RebuildResult {
+        proxies,
+        dialer_registry,
+        ..
+    } = meow_config::rebuild_from_raw(&raw).expect("quic + dialer-proxy must parse");
+    for (name, tcp, udp) in [("tt-h3", "HK-UDP", "HK-UDP"), ("tt-h2", "HK-TCP", "HK-TCP")] {
+        for (network, expected) in [(Network::Tcp, tcp), (Network::Udp, udp)] {
+            let metadata = Metadata {
+                network,
+                host: "example.com".into(),
+                dst_port: 443,
+                ..Default::default()
+            };
+            assert_eq!(
+                proxies[name]
+                    .dialer_hop(&metadata)
+                    .unwrap_or_else(|| panic!("{name} names no hop over {network:?}"))
+                    .name(),
+                expected,
+                "{name} over {network:?}"
+            );
+        }
+    }
+    drop(dialer_registry);
 }

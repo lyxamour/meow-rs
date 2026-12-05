@@ -55,15 +55,19 @@ fn no_proxy_dep() {
 ///
 /// `simple_obfs/server.rs` is an intentional exception: it is the server
 /// side of the simple-obfs transport, consumed by the `listener-shadowsocks`
-/// inbound.  Only the fake HTTP header string `"Server: nginx"` trips the
-/// `\bServer\b` heuristic — the module does not use `accept`, `bind`, or
-/// `listen`.
+/// inbound.  `tls/server.rs` and `reality_server.rs` are also intentional:
+/// they accept TLS over a caller-supplied stream for inbound transports, but
+/// they still may not bind or listen on sockets — listener construction and
+/// connection admission stay outside this crate.  Those files are therefore
+/// checked only for socket-ownership symbols, not for acceptor naming.
 #[test]
 fn no_server_side_symbols_in_src() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
     // Files exempt from the check (relative to `src/`).
     let exempt: &[&str] = &["simple_obfs/server.rs"];
+    // Stream acceptors are inbound scope, but socket ownership remains forbidden.
+    let stream_acceptors: &[&str] = &["tls/server.rs", "reality_server.rs"];
 
     // Patterns that indicate server-side code.
     let forbidden_patterns = [
@@ -86,11 +90,13 @@ fn no_server_side_symbols_in_src() {
     walk_rs_files(&src_dir, &mut |path, content| {
         // Skip exempt files (e.g. `simple_obfs/server.rs`). Normalise path
         // separators so the check works on both Unix and Windows.
+        let mut stream_acceptor = false;
         if let Ok(rel) = path.strip_prefix(&src_dir) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if exempt.contains(&rel_str.as_str()) {
                 return;
             }
+            stream_acceptor = stream_acceptors.contains(&rel_str.as_str());
         }
         let test_only = test_only_lines(path, content);
         for (line_no, line) in content.lines().enumerate() {
@@ -104,6 +110,11 @@ fn no_server_side_symbols_in_src() {
                 continue;
             }
             for (re, pat) in regexes.iter().zip(forbidden_patterns.iter()) {
+                if stream_acceptor
+                    && matches!(*pat, r"\baccept\b" | r"\bServer\b" | r"\bAcceptor\b")
+                {
+                    continue;
+                }
                 if re.is_match(line) {
                     violations.push(format!(
                         "{}:{}: '{}' matches pattern '{}'",
@@ -543,11 +554,12 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "bind_udp's fall-through when no binding/protector is installed",
     ),
+    // Inbound controller sockets, not outbound dials.
     (
-        "crates/meow-proxy/src/direct.rs",
+        "crates/meow-api/src/endpoint.rs",
         "Socket::new(",
         1,
-        "routing-mark dial; applies meow_common::apply_outbound_interface itself",
+        "the external-controller-tls listener's dual-stack [::] bind",
     ),
     // Vendored anytls: its own protect helper and its server side.
     (
@@ -593,8 +605,9 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-dns/src/server.rs",
         "UdpSocket::bind(",
-        1,
-        "inbound DNS listener",
+        2,
+        "inbound DNS listener — :0 retries alternate which protocol picks \
+         the port (Windows per-protocol exclusions can partition it)",
     ),
     (
         "crates/meow-listener/src/socks5_udp.rs",
@@ -603,10 +616,30 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "inbound SOCKS5 UDP relay socket facing the client",
     ),
     (
+        "crates/meow-tunnel/src/app_lookup.rs",
+        "UdpSocket::bind(",
+        1,
+        "local-address probe for the traffic ledger's app lookup (macOS, \
+         Windows): bound to a flow's source address and dropped unused, never \
+         sends",
+    ),
+    (
+        "crates/meow-listener/src/tproxy/mod.rs",
+        "TcpSocket::new_v4(",
+        1,
+        "inbound tproxy listening socket (IP_TRANSPARENT before bind), never dials",
+    ),
+    (
+        "crates/meow-listener/src/tproxy/mod.rs",
+        "TcpSocket::new_v6(",
+        1,
+        "inbound tproxy listening socket (IPV6_TRANSPARENT before bind), never dials",
+    ),
+    (
         "crates/meow-listener/src/tproxy/udp.rs",
         "libc::socket(",
         1,
-        "IP_TRANSPARENT reply socket towards the inbound client",
+        "transparent UDP ingress/reply sockets; ingresses never dial, replies face the client",
     ),
     (
         "crates/meow-listener/src/tun/local_dns.rs",
@@ -615,10 +648,51 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "loopback DNS listener (127.0.0.1:53 / [::1]:53)",
     ),
     (
+        "crates/meow-listener/src/tun/policy_route.rs",
+        "Socket::new(",
+        1,
+        "NETLINK_ROUTE socket installing the TUN policy rules; not IP-routed",
+    ),
+    (
+        "crates/meow-common/src/nftset.rs",
+        "libc::socket(",
+        1,
+        "AF_NETLINK nftables set-element socket; not IP-routed",
+    ),
+    (
         "crates/meow-app/src/arp.rs",
         "libc::socket(",
         1,
         "AF_PACKET ARP frame on an explicit interface; not IP-routed",
+    ),
+    (
+        "crates/meow-proxy/src/wireguard/pump.rs",
+        "Socket::new(",
+        2,
+        "smoltcp tcp::Socket/udp::Socket struct constructors — userspace \
+         netstack objects with no fd to bind; the endpoint OS socket is \
+         created via meow_common::bind_udp_for_peer (adapter.rs)",
+    ),
+    (
+        "crates/meow-listener/src/wireguard/actor.rs",
+        "Socket::new(",
+        1,
+        "smoltcp tcp::Socket struct constructor for the lazy listen pool — \
+         userspace netstack object with no fd to bind",
+    ),
+    (
+        "crates/meow-listener/src/wireguard/mod.rs",
+        "UdpSocket::bind(",
+        1,
+        "inbound WireGuard listener endpoint socket facing the peers — \
+         bound by the app before spawn, never dials",
+    ),
+    // A separate process, never inside the engine.
+    (
+        "crates/meow-cli/src/client.rs",
+        "TcpStream::connect(",
+        1,
+        "meow-cli dialing meow's external-controller, as any API client does",
     ),
 ];
 

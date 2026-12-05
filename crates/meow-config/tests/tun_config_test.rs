@@ -13,17 +13,21 @@
 //! | T3  | full section → every typed field lands                             |
 //! | T4  | `mtu` below 1280 → hard error                                      |
 //! | T5  | invalid `inet4-address` CIDR → hard error                          |
-//! | T6  | `dns-hijack: [any:53]` → hijack on                                 |
+//! | T6  | `dns-hijack: [any:53]` → hijack on; absent → on; `[]` → off        |
 //! | T7  | `dns-hijack` with only non-53 entries → hijack off (warn-only)     |
-//! | T8  | upstream-only fields (`stack`, `strict-route`, …) → warn, not err  |
-//! | T8b | `inet6-address` (#375): honoured only under `auto-route: global`,  |
+//! | T8  | upstream-only fields (`strict-route`, …) → warn, not err           |
+//! | T8b | `inet6-address` (#375): honoured only in global route scope,       |
 //! |     | string or list form, invalid CIDR → hard error                     |
+//! | T11 | `auto-route` unset / `true` → global scope on Linux, macOS and     |
+//! |     | Windows; `fake-ip` opts out                                        |
 //! | T9  | `udp-timeout: 0` → hard error                                      |
 //! | T10 | `enable: false` with other fields set → parsed but disabled        |
 //! | T16 | `TunConfig` semantic equality — the PUT reconcile diff boundary    |
 //! |     | (issue #543): respellings/ignored fields equal, real params not  |
 //! | T17 | `global_route_outbound_interface` (the pre-build binding gate,    |
 //! |     | issue #695) agrees with the parsed `TunConfig`                     |
+//! | T18 | unset `inet4-address` → the fake-IP range's first /30, like mihomo |
+//! | T20 | `stack`: `system`/`mixed` → kernel TCP; everything else → lwip     |
 
 use std::time::Duration;
 
@@ -45,9 +49,11 @@ async fn t1_no_tun_block_yields_default_disabled() {
         .expect("config must load");
     assert!(!cfg.tun.enable, "default tun must be disabled");
     assert_eq!(cfg.tun.mtu, 1500);
-    assert_eq!(cfg.tun.inet4_address.to_string(), "172.19.0.1/30");
+    // The default fake-IP range's first /30, which the pool never hands
+    // out, like mihomo.
+    assert_eq!(cfg.tun.inet4_address.to_string(), "198.18.0.1/30");
     assert!(cfg.tun.auto_route, "auto-route defaults on");
-    assert!(!cfg.tun.dns_hijack, "dns-hijack defaults off");
+    assert!(cfg.tun.dns_hijack, "dns-hijack defaults on");
     assert_eq!(
         cfg.tun.max_connections, 256,
         "TUN inherits the global max-connections default"
@@ -140,6 +146,22 @@ tun:
     assert!(cfg.tun.dns_hijack);
 }
 
+/// Capturing the traffic includes its DNS: no `dns-hijack` key is needed,
+/// and an empty list is the way to turn it off.
+#[tokio::test]
+async fn t6b_dns_hijack_defaults_on_and_empty_list_disables() {
+    let hijack = |yaml: &'static str| async move {
+        load_config_from_str(yaml)
+            .await
+            .expect("config must load")
+            .tun
+            .dns_hijack
+    };
+    assert!(hijack("tun:\n  enable: true\n").await);
+    assert!(hijack("tun:\n  enable: true\n  dns-hijack:\n").await);
+    assert!(!hijack("tun:\n  enable: true\n  dns-hijack: []\n").await);
+}
+
 #[tokio::test]
 async fn t7_dns_hijack_non_53_entries_warn_and_disable() {
     let yaml = r#"
@@ -162,7 +184,6 @@ async fn t8_upstream_only_fields_warn_but_load() {
     let yaml = r#"
 tun:
   enable: true
-  stack: system
   strict-route: true
   auto-detect-interface: true
   inet6-address: fdfe:dcba:9876::1/126
@@ -174,7 +195,7 @@ tun:
 
 // ─── T8b: inet6-address (#375) ────────────────────────────────────────────
 // Opt-in IPv6 capture for global route mode: string or mihomo list form,
-// honoured only under `auto-route: global`, validated everywhere.
+// honoured only in global route scope, validated everywhere.
 
 #[tokio::test]
 async fn t8b_inet6_address_is_honoured_only_in_global_mode() {
@@ -215,15 +236,19 @@ async fn t8b_inet6_address_is_honoured_only_in_global_mode() {
     assert_eq!(v6(&format!("{global}  inet6-address: ''\n")).await, None);
     assert_eq!(v6(&format!("{global}  inet6-address: []\n")).await, None);
 
+    // Global scope is also what an unset `auto-route` and `true` select.
+    if meow_config::TunRouteMode::default() == meow_config::TunRouteMode::Global {
+        for mode in ["", "  auto-route: true\n"] {
+            let yaml =
+                format!("tun:\n  enable: true\n{mode}  inet6-address: fdfe:dcba:9876::1/126\n");
+            assert_eq!(v6(&yaml).await, Some(want), "{yaml}");
+        }
+    }
+
     // Every other mode has no IPv6 routes to send into the device: the
     // address is ignored (with a warning), and normalised out so it cannot
     // trigger a listener restart on reload.
-    for mode in [
-        "",
-        "  auto-route: true\n",
-        "  auto-route: fake-ip\n",
-        "  auto-route: false\n",
-    ] {
+    for mode in ["  auto-route: fake-ip\n", "  auto-route: false\n"] {
         let yaml = format!("tun:\n  enable: true\n{mode}  inet6-address: fdfe:dcba:9876::1/126\n");
         assert_eq!(v6(&yaml).await, None, "{yaml}");
     }
@@ -276,27 +301,39 @@ tun:
 // ─── T11–T14: auto-route modes (#375) ─────────────────────────────────────
 
 #[tokio::test]
-async fn t11_auto_route_bool_compat_maps_to_fake_ip() {
+async fn t11_auto_route_bool_maps_to_the_default_scope() {
     use meow_config::TunRouteMode;
 
-    // mihomo's boolean forms keep working: true = fake-IP scope, false = off.
+    // mihomo's boolean forms: true = capture everything that can be, false
+    // = off.
     let on = load_config_from_str("tun:\n  enable: true\n  auto-route: true\n")
         .await
         .expect("config must load");
     assert!(on.tun.auto_route);
-    assert_eq!(on.tun.route_mode, TunRouteMode::FakeIp);
+    assert_eq!(on.tun.route_mode, TunRouteMode::default());
 
     let off = load_config_from_str("tun:\n  enable: true\n  auto-route: false\n")
         .await
         .expect("config must load");
     assert!(!off.tun.auto_route);
 
-    // Absent → default on, fake-IP scope.
+    // Absent → on, in the same scope as `true`.
     let default = load_config_from_str("tun:\n  enable: true\n")
         .await
         .expect("config must load");
     assert!(default.tun.auto_route);
-    assert_eq!(default.tun.route_mode, TunRouteMode::FakeIp);
+    assert_eq!(default.tun.route_mode, TunRouteMode::default());
+}
+
+/// `auto-route: true` captures all traffic wherever outbound sockets can be
+/// bound to the physical interface.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn t11b_default_scope_is_global_where_supported() {
+    assert_eq!(
+        meow_config::TunRouteMode::default(),
+        meow_config::TunRouteMode::Global
+    );
 }
 
 #[tokio::test]
@@ -376,11 +413,18 @@ async fn t16_tun_config_semantic_equality_boundary() {
             .tun
     }
 
+    use meow_config::TunRouteMode;
+
     let explicit_bool = tun("tun:\n  enable: true\n  auto-route: true\n").await;
     let fake_ip_mode = tun("tun:\n  enable: true\n  auto-route: fake-ip\n").await;
+    let global_mode = tun("tun:\n  enable: true\n  auto-route: global\n").await;
     let omitted = tun("tun:\n  enable: true\n").await;
-    assert_eq!(explicit_bool, fake_ip_mode, "`true` ≡ `fake-ip` mode");
-    assert_eq!(explicit_bool, omitted, "omitted ≡ default fake-ip scope");
+    let (default_mode, other_mode) = match TunRouteMode::default() {
+        TunRouteMode::Global => (&global_mode, "fake-ip"),
+        TunRouteMode::FakeIp => (&fake_ip_mode, "global"),
+    };
+    assert_eq!(&explicit_bool, default_mode, "`true` ≡ the default scope");
+    assert_eq!(explicit_bool, omitted, "omitted ≡ `true`");
 
     let ignored_fields = tun("tun:\n  enable: true\n  stack: gvisor\n  strict-route: true\n").await;
     assert_eq!(
@@ -396,9 +440,14 @@ async fn t16_tun_config_semantic_equality_boundary() {
         tun("tun:\n  enable: true\n  mtu: 9000\n").await,
         "a real mtu change must differ"
     );
-    assert_ne!(
+    assert_eq!(
         omitted,
         tun("tun:\n  enable: true\n  dns-hijack:\n    - any:53\n").await,
+        "dns-hijack: [any:53] ≡ omitted"
+    );
+    assert_ne!(
+        omitted,
+        tun("tun:\n  enable: true\n  dns-hijack: []\n").await,
         "a real dns-hijack change must differ"
     );
     assert_ne!(
@@ -407,13 +456,13 @@ async fn t16_tun_config_semantic_equality_boundary() {
         "inherited max-connections must differ"
     );
 
-    // `outbound-interface` is ignored outside `auto-route: global` — a
-    // value that does nothing must not reach the diff, or a PUT touching
-    // only it would bounce a healthy fake-ip listener (issue #543
-    // review).
-    let ignored_iface = tun("tun:\n  enable: true\n  outbound-interface: eth9\n").await;
+    // `outbound-interface` is ignored outside global scope — a value that
+    // does nothing must not reach the diff, or a PUT touching only it
+    // would bounce a healthy fake-ip listener (issue #543 review).
+    let ignored_iface =
+        tun("tun:\n  enable: true\n  auto-route: fake-ip\n  outbound-interface: eth9\n").await;
     assert_eq!(
-        omitted, ignored_iface,
+        fake_ip_mode, ignored_iface,
         "outbound-interface under fake-ip scope must not change the diff"
     );
     assert_ne!(
@@ -425,6 +474,7 @@ async fn t16_tun_config_semantic_equality_boundary() {
     // Remaining listener inputs are covered by the derived PartialEq —
     // pin a representative from each family so the diff can't silently
     // stop noticing a field (issue #543 review).
+    let other_mode = format!("tun:\n  enable: true\n  auto-route: {other_mode}\n");
     for (yaml, what) in [
         ("tun:\n  enable: true\n  device: tun7\n", "device"),
         (
@@ -432,7 +482,7 @@ async fn t16_tun_config_semantic_equality_boundary() {
             "inet4-address",
         ),
         ("tun:\n  enable: true\n  udp-timeout: 30\n", "udp-timeout"),
-        ("tun:\n  enable: true\n  auto-route: global\n", "route_mode"),
+        (other_mode.as_str(), "route_mode"),
     ] {
         assert_ne!(omitted, tun(yaml).await, "a real {what} change must differ");
     }
@@ -491,4 +541,151 @@ async fn t17_global_route_gate_matches_parsed_config() {
         Some(None),
         "no outbound-interface → auto-detect"
     );
+    if TunRouteMode::default() == TunRouteMode::Global {
+        assert_eq!(
+            gate("tun:\n  enable: true\n  auto-route: true\n  outbound-interface: eth0\n"),
+            Some(Some("eth0".to_owned()))
+        );
+        assert_eq!(gate("tun:\n  enable: true\n"), Some(None));
+    }
+}
+
+// ─── T18: the default address follows the fake-IP range ──────────────────
+// A fixed private subnet (the old `172.19.0.1/30`) takes the gateway and
+// first containers of a Docker network on that subnet. The fake-IP range's
+// reserved first /30 is outside every LAN and container network.
+
+#[tokio::test]
+async fn t18_inet4_address_defaults_to_the_fake_ip_ranges_first_slash_30() {
+    let load = |dns: &'static str, tun: &'static str| async move {
+        let yaml = format!("dns:\n  enable: true\n{dns}tun:\n  enable: true\n{tun}");
+        load_config_from_str(&yaml)
+            .await
+            .expect("config must load")
+            .tun
+            .inet4_address
+            .to_string()
+    };
+
+    assert_eq!(
+        load("  enhanced-mode: fake-ip\n", "").await,
+        "198.18.0.1/30"
+    );
+    assert_eq!(
+        load(
+            "  enhanced-mode: fake-ip\n  fake-ip-range: 28.0.0.1/8\n",
+            ""
+        )
+        .await,
+        "28.0.0.1/30"
+    );
+    // The host is the pool's gateway however the range is written.
+    assert_eq!(
+        load(
+            "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/15\n",
+            ""
+        )
+        .await,
+        "198.18.0.1/30"
+    );
+    // Like mihomo, the range sets it in every DNS mode.
+    assert_eq!(
+        load("  fake-ip-range: 28.0.0.1/8\n", "").await,
+        "28.0.0.1/30"
+    );
+    // An explicit address wins.
+    assert_eq!(
+        load(
+            "  enhanced-mode: fake-ip\n  fake-ip-range: 28.0.0.1/8\n",
+            "  inet4-address: 172.19.0.1/30\n"
+        )
+        .await,
+        "172.19.0.1/30"
+    );
+}
+
+#[test]
+fn t18b_unusable_fake_ip_ranges_fall_back_to_the_default_range() {
+    use meow_config::default_tun_inet4_address as default_for;
+
+    assert_eq!(default_for(None).to_string(), "198.18.0.1/30");
+    assert_eq!(default_for(Some("10.0.0.0/29")).to_string(), "10.0.0.1/30");
+    // Too small to hold the pool's reserved block and a fake IP, not
+    // IPv4, or not a CIDR.
+    for range in ["10.0.0.0/30", "fdfe:dcba:9876::/64", "not-a-cidr"] {
+        assert_eq!(
+            default_for(Some(range)).to_string(),
+            "198.18.0.1/30",
+            "{range}"
+        );
+    }
+}
+
+// ─── T19: inet4-address list form (mihomo `[]netip.Prefix`) ──────────────
+
+#[tokio::test]
+async fn t19_inet4_address_list_form_uses_the_first_entry() {
+    let load = |v: &'static str| async move {
+        let yaml = format!("tun:\n  enable: true\n  inet4-address: {v}\n");
+        load_config_from_str(&yaml)
+            .await
+            .map(|c| c.tun.inet4_address.to_string())
+    };
+    assert_eq!(load("[10.9.0.1/30]").await.unwrap(), "10.9.0.1/30");
+    assert_eq!(
+        load("[10.9.0.1/30, 10.8.0.1/30]").await.unwrap(),
+        "10.9.0.1/30",
+        "first entry wins"
+    );
+    assert_eq!(load("[]").await.unwrap(), "198.18.0.1/30", "[] is unset");
+    assert_eq!(load("''").await.unwrap(), "198.18.0.1/30", "'' is unset");
+    for bad in ["[7]", "[not-a-cidr]", "{a: 1}"] {
+        let err = load(bad).await.expect_err(bad).to_string();
+        assert!(err.contains("inet4-address"), "{bad}: {err}");
+    }
+}
+
+/// Non-finite YAML floats deserialize through `serde_json::Value` as
+/// `Null` — not a string — so they were silently "unset" under the
+/// `Value` field. With the old `Option<String>` the spelling reached the
+/// CIDR parse as text and was a hard error; keep it one.
+#[tokio::test]
+async fn t19b_inet4_address_non_finite_float_errors() {
+    let load = |v: &'static str| async move {
+        let yaml = format!("tun:\n  enable: true\n  inet4-address: {v}\n");
+        load_config_from_str(&yaml)
+            .await
+            .map(|c| c.tun.inet4_address.to_string())
+    };
+    for bad in [".nan", ".inf", "-.inf", "1e999"] {
+        let err = load(bad).await.expect_err(bad).to_string();
+        assert!(err.contains("inet4-address"), "{bad}: {err}");
+    }
+    // The same hole through the list spelling.
+    let err = load("[.nan]").await.expect_err("[.nan]").to_string();
+    assert!(err.contains("inet4-address"), "[.nan]: {err}");
+}
+
+// ─── T20: `tun.stack` ───────────────────────────────────────────────────
+
+/// `tun.stack`: `system`/`mixed` select the kernel TCP stack, everything
+/// else the userspace one.
+#[tokio::test]
+async fn t20_stack_system_and_mixed_select_the_kernel_tcp_stack() {
+    for (value, want) in [
+        ("system", meow_config::TunStack::System),
+        ("Mixed", meow_config::TunStack::System),
+        ("gvisor", meow_config::TunStack::Lwip),
+        ("mips", meow_config::TunStack::Lwip),
+        ("lwip", meow_config::TunStack::Lwip),
+    ] {
+        let cfg = load_config_from_str(&format!("tun:\n  enable: true\n  stack: {value}\n"))
+            .await
+            .expect("parses");
+        assert_eq!(cfg.tun.stack, want, "stack: {value}");
+    }
+    let cfg = load_config_from_str("tun:\n  enable: true\n")
+        .await
+        .unwrap();
+    assert_eq!(cfg.tun.stack, meow_config::TunStack::Lwip);
 }

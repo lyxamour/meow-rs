@@ -1,6 +1,6 @@
 # Releasing meow-rs
 
-meow-rs ships as **13 crates** published together to [crates.io](https://crates.io)
+meow-rs ships as **15 crates** published together to [crates.io](https://crates.io)
 at a single workspace version. This is the checklist for cutting a release.
 
 > [!IMPORTANT]
@@ -16,7 +16,7 @@ at a single workspace version. This is the checklist for cutting a release.
 2. Add it to the repo as the **`CARGO_REGISTRY_TOKEN`** Actions secret
    (`Settings → Secrets and variables → Actions`). The
    [`publish.yml`](../.github/workflows/publish.yml) workflow reads it.
-3. Confirm you own all 13 crate names on crates.io.
+3. Confirm you own all 15 crate names on crates.io.
 
 ## The crates & publish order
 
@@ -26,9 +26,9 @@ dependencies — including **dev-dependencies**, which crates.io validates at pu
 time (e.g. `meow-tunnel` dev-depends on `meow-config`, so config goes first):
 
 ```
-meow-common  meow-trie  meow-anytls  meow-lwip  meow-transport   (leaves)
-meow-rules   meow-dns                        (→ common, trie)
-meow-proxy                                   (→ common, dns, transport, anytls)
+meow-common  meow-trie  meow-anytls  meow-lwip  meow-wireguard  meow-transport   (leaves)
+meow-rules   meow-dns   meow-wgstack           (→ common, trie)
+meow-proxy                                   (→ common, dns, transport, anytls, wireguard, wgstack)
 meow-config                                  (→ common, trie, dns, rules, proxy)
 meow-tunnel                                  (→ …, + dev-dep on config)
 meow-listener  meow-api                      (→ tunnel, config)
@@ -60,6 +60,35 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    - opens `## [X.Y.Z] - YYYY-MM-DD` directly under `## [Unreleased]`, which
      stays as an empty heading.
 
+   That `cargo update -w` can move `boring`, `boring-sys` or `tokio-boring`
+   (they move together — see the note in `Cargo.toml`). If it does, check the
+   `armv7-unknown-linux-musleabihf` leg's patch target before tagging: that leg
+   sed-patches `boring`'s vendored `src/x509/verify.rs`
+   ([`scripts/build-armv7-musl.sh`](../scripts/build-armv7-musl.sh)) and fails
+   the leg — blocking the whole release — when the patched line is gone. The
+   sources are unpacked by then (`cargo check` below does it), so:
+
+   ```bash
+   ver=$(awk '/^\[\[package\]\]/{pkg=""} /^name = "boring"$/{pkg="boring"} pkg=="boring" && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+   grep -l 'X509_VERIFY_PARAM_set_time(self\.as_ptr(), time)' \
+     "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/boring-"$ver"/src/x509/verify.rs 2>/dev/null
+   ```
+
+   Expected: prints the vendored `verify.rs` path. Empty output means the leg
+   will fail on the release run — update the script or revert the bump first.
+   The build script now checks the locked version itself and stops with that
+   message before the compile, so a moved call is reported as a patch problem
+   rather than as a type mismatch inside `boring`.
+   For the definitive check, run the leg itself, with the same digest-pinned
+   image `build.yml` uses:
+
+   ```bash
+   cargo check --workspace
+   docker run --rm -v "$PWD:/src" -w /src \
+     ghcr.io/rust-cross/rust-musl-cross:armv7-musleabihf-amd64@sha256:c2603200841eac1a6681d7beef44816c9954b0f59952ae7ae96652788287e16f \
+     bash scripts/build-armv7-musl.sh
+   ```
+
    The workflow commits that as `chore(release): X.Y.Z` and pushes branch
    `release/vX.Y.Z`. The same script works locally
    (`scripts/release/prepare.sh [X.Y.Z]` in a clean checkout with tags).
@@ -76,7 +105,7 @@ secret beyond `CARGO_REGISTRY_TOKEN` is involved.
    It checks that `CHANGELOG.md` has the `## [X.Y.Z]` section, creates the
    annotated tag `vX.Y.Z` on the merge commit, and then calls:
    - [`publish.yml`](../.github/workflows/publish.yml) — verifies the tag
-     matches the workspace version and publishes all 13 crates in order;
+     matches the workspace version and publishes all 15 crates in order;
    - [`release.yml`](../.github/workflows/release.yml) — builds the binaries
      and OpenWrt packages and publishes the GitHub Release, with the
      `CHANGELOG.md` section as its notes.
@@ -114,7 +143,7 @@ wins; the other sees the tag and stands down.
 ### Rehearsal
 
 - **crates.io:** `Actions → Publish to crates.io → Run workflow` with
-  **dry-run** left ticked packages and verifies all 13 crates without
+  **dry-run** left ticked packages and verifies all 15 crates without
   uploading.
 - **Binaries:** `Actions → Release → Run workflow` with a tag builds the full
   artifact matrix without publishing a Release.
@@ -151,7 +180,7 @@ part of cutting a stable release; it needs no manual steps.
   *first* publish (0.15.0). It does **not** apply to new versions of existing
   crates.
 - **New versions of existing crates:** a much higher limit, so a normal release
-  publishes all 13 crates back-to-back without throttling.
+  publishes all 15 crates back-to-back without throttling.
 
 ## Forked dependencies
 
@@ -178,8 +207,8 @@ version here — never point `[workspace.dependencies]` at a git rev.
 If the publish workflow is unavailable, publish locally (logged in via `cargo login`):
 
 ```bash
-for c in meow-common meow-trie meow-anytls meow-lwip meow-transport \
-         meow-rules meow-dns meow-proxy \
+for c in meow-common meow-trie meow-anytls meow-lwip meow-wireguard \
+         meow-wgstack meow-transport meow-rules meow-dns meow-proxy \
          meow-config meow-tunnel meow-listener meow-api \
          meow-app; do
   cargo publish -p "$c" || break   # waits for index propagation between crates

@@ -743,6 +743,8 @@ pub enum SkipperMode {
 pub struct Skipper {
     trie: DomainTrie<()>,
     mode: SkipperMode,
+    /// `+.*` covers any single-label apex and all its subdomains.
+    match_all: bool,
     /// True if no patterns were configured. WhiteList with an empty trie is
     /// a foot-gun (would bypass everything) — we treat empty WhiteList as
     /// "skip nothing" and emit a warn at construction time.
@@ -753,34 +755,26 @@ impl Skipper {
     pub fn new(patterns: &[String], mode: SkipperMode) -> Self {
         let mut trie: DomainTrie<()> = DomainTrie::new();
         let mut inserted = 0usize;
+        let mut match_all = false;
         for raw in patterns {
             let pat = raw.trim();
             if pat.is_empty() {
                 continue;
             }
-            // Plain entries are treated as suffix-match per upstream
-            // (`fake-ip-filter: ["example.com"]` should skip *.example.com).
-            // If the user explicitly prefixed with `+.` or `*.` or `.`,
-            // pass through unchanged.
-            // Plain / `+.` entries match the root domain too — this matches
-            // upstream `fake-ip-filter` semantics where `example.com` skips
-            // both `example.com` and `*.example.com`. `DomainTrie`'s `+.`
-            // wildcard alone does NOT include the root (see
-            // `NameserverPolicy::insert_wildcard`), so we insert the bare
-            // domain explicitly in those cases.
-            let (suffix_pattern, also_insert_bare): (String, Option<&str>) =
-                if let Some(rest) = pat.strip_prefix("+.") {
-                    (pat.to_string(), Some(rest))
-                } else if pat.starts_with("*.") || pat.starts_with('.') {
-                    (pat.to_string(), None)
-                } else {
-                    (format!("+.{pat}"), Some(pat))
-                };
-            let mut ok = trie.insert(&suffix_pattern, ());
-            if let Some(bare) = also_insert_bare {
-                ok = trie.insert(bare, ()) || ok;
+            // mihomo's `+.` adds both an apex and its subdomains; with
+            // the single-label wildcard apex, `+.*` therefore covers every
+            // domain depth. Keep bare `*` distinct from this suffix form.
+            if pat == "+.*" {
+                match_all = true;
+                inserted += 1;
+                continue;
             }
-            if ok {
+            // Entries go in as written, matching upstream fake-ip-filter's
+            // DomainSet semantics: a plain `example.com` is an EXACT match
+            // only (NOT a suffix), `+.` covers the root plus any-depth
+            // subdomains, `*.` covers exactly one label, `.` covers
+            // subdomains at any depth excluding the root.
+            if trie.insert(pat, ()) {
                 inserted += 1;
             } else {
                 warn!("fakeip: skipper ignoring unparsable pattern '{}'", raw);
@@ -793,7 +787,12 @@ impl Skipper {
                  treating as 'skip nothing' instead"
             );
         }
-        Self { trie, mode, empty }
+        Self {
+            trie,
+            mode,
+            match_all,
+            empty,
+        }
     }
 
     /// True if `host` should bypass fake-IP and go to a real resolver.
@@ -802,7 +801,8 @@ impl Skipper {
             // Empty filter ⇒ never skip (BlackList semantics by default).
             return false;
         }
-        let matched = self.trie.search(host).is_some();
+        let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
+            || self.trie.search(host).is_some();
         match self.mode {
             SkipperMode::BlackList => matched,
             SkipperMode::WhiteList => !matched,
@@ -1071,6 +1071,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn skipper_wildcard_suffix_covers_all_domain_depths() {
+        for mode in [SkipperMode::BlackList, SkipperMode::WhiteList] {
+            let skipper = Skipper::new(&["+.*".to_string()], mode);
+            for host in [
+                "localhost",
+                "example.com",
+                "a.b.example.com",
+                "EXAMPLE.COM.",
+            ] {
+                assert_eq!(
+                    skipper.should_skip(host),
+                    mode == SkipperMode::BlackList,
+                    "{mode:?}: {host}"
+                );
+            }
+        }
+
+        // The guard's exclusion side: empty and dots-only names never match,
+        // and a bare `*` entry keeps its distinct (literal-label) meaning.
+        let skipper = Skipper::new(&["+.*".to_string()], SkipperMode::BlackList);
+        for host in ["", ".", "..."] {
+            assert!(
+                !skipper.should_skip(host),
+                "all-dot or empty host must not match: {host:?}"
+            );
+        }
+        let bare = Skipper::new(&["*".to_string()], SkipperMode::BlackList);
+        assert!(
+            !bare.should_skip("example.com"),
+            "bare * must stay distinct from the +.* all-domain form"
+        );
+    }
+
     /// Table-driven merge of the former `skipper_blacklist_skips_matched`,
     /// `skipper_whitelist_skips_unmatched`, `skipper_plain_entry_is_suffix`
     /// and `skipper_empty_filter_never_skips` cases. Every row is evaluated
@@ -1124,14 +1158,15 @@ mod tests {
                 host: "other.test",
                 expect_skip: true,
             },
-            // A plain entry is a suffix match that also covers the root, and
-            // must respect label boundaries (not a raw substring match).
+            // A plain entry is an exact match (upstream DomainSet semantics):
+            // it covers only the root itself, never subdomains, and still
+            // respects label boundaries.
             Case {
                 label: "blacklist/plain/sub",
                 patterns: &["example.com"],
                 mode: SkipperMode::BlackList,
                 host: "foo.example.com",
-                expect_skip: true,
+                expect_skip: false,
             },
             Case {
                 label: "blacklist/plain/root",

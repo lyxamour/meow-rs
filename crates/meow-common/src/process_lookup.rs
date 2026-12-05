@@ -10,8 +10,10 @@
 //! [`enable_inbound_process_info`].
 
 use crate::network::Network;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 /// `true` on platforms with a real [`find_process`] implementation
 /// (Linux / macOS / Windows); `false` where it is a stub that always
@@ -72,11 +74,17 @@ pub struct ProcessInfo {
 /// is the socket endpoint as seen by meow-rs's inbound — i.e. the client's
 /// source address when it connected to the proxy listener.
 ///
+/// An IPv4-mapped `local_addr` (`::ffff:a.b.c.d`, how a dual-stack
+/// listener sees an IPv4 client) is looked up as the IPv4 address it maps,
+/// which finds the client's socket whether it is an AF_INET one or an
+/// AF_INET6 one connected from that address.
+///
 /// This is a synchronous scan of OS tables (`/proc`, `libproc`,
 /// `GetExtended*Table`); callers on an async runtime should prefer
 /// [`find_process_async`], which offloads it to the blocking pool.
 pub fn find_process(network: Network, local_addr: SocketAddr) -> Option<ProcessInfo> {
-    platform::find_process(network, local_addr)
+    let local = SocketAddr::new(local_addr.ip().to_canonical(), local_addr.port());
+    platform::find_process(network, local)
 }
 
 /// Async counterpart of [`find_process`]: the platform scan is synchronous
@@ -109,6 +117,189 @@ pub async fn find_process_async(network: Network, local_addr: SocketAddr) -> Opt
 pub fn disable_socket_table_cache() {
     #[cfg(target_os = "linux")]
     platform::disable_socket_table_cache();
+}
+
+/// `find-process-mode` (mihomo compat, issue #974): when the tunnel may
+/// walk the OS socket table to name a flow's owning process.
+///
+/// Parsed from the `find-process-mode` config key and `PATCH /configs`;
+/// serialized lowercase. [`Self::Strict`] is the upstream default and
+/// independent of meow-rs's top-level `strict: true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessLookupMode {
+    /// Look up every eligible new inbound flow before mode dispatch, even
+    /// when no rule consumes process metadata (upstream `always`).
+    Always,
+    /// One-shot lookup, only when the first reached rule predicate demands
+    /// process metadata — upstream's `strict` lookup callback (default).
+    #[default]
+    Strict,
+    /// Never look up; predicates evaluate against the metadata the
+    /// inbound supplied (upstream `off`). Process rules still parse,
+    /// compile and evaluate normally.
+    Off,
+}
+
+impl ProcessLookupMode {
+    /// The canonical lowercase spelling (`always` / `strict` / `off`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Strict => "strict",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::fmt::Display for ProcessLookupMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ProcessLookupMode {
+    type Err = String;
+
+    /// Case-insensitive, upstream `ParseFindProcessMode`: `ALWAYS`,
+    /// `Strict` and `off` all read the same.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("always") {
+            Ok(Self::Always)
+        } else if s.eq_ignore_ascii_case("strict") {
+            Ok(Self::Strict)
+        } else if s.eq_ignore_ascii_case("off") {
+            Ok(Self::Off)
+        } else {
+            Err(format!(
+                "invalid find-process-mode '{s}' (expected always, strict or off)"
+            ))
+        }
+    }
+}
+
+impl Serialize for ProcessLookupMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ProcessLookupMode {
+    /// A string value parsed like [`std::str::FromStr`]: an unsupported
+    /// spelling is a hard deserialization error, not a warning — matching
+    /// upstream's raw-config parse failure.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A tunnel's live [`ProcessLookupMode`], shared with its traffic ledger:
+/// one relaxed `AtomicU8` behind the `Arc`. The ledger's app-lookup
+/// worker rechecks it before each queued scan, so `off` suppresses even
+/// scans submitted while the mode was still on.
+#[derive(Debug)]
+pub struct ProcessLookupPolicy(AtomicU8);
+
+impl Default for ProcessLookupPolicy {
+    /// The derived `AtomicU8` zero would read as `Always` — the mode
+    /// enum's `Default` (`Strict`) is what a fresh policy must hold.
+    fn default() -> Self {
+        Self::new(ProcessLookupMode::default())
+    }
+}
+
+impl ProcessLookupPolicy {
+    pub fn new(mode: ProcessLookupMode) -> Self {
+        Self(AtomicU8::new(mode as u8))
+    }
+
+    pub fn get(&self) -> ProcessLookupMode {
+        match self.0.load(Ordering::Relaxed) {
+            0 => ProcessLookupMode::Always,
+            2 => ProcessLookupMode::Off,
+            _ => ProcessLookupMode::Strict,
+        }
+    }
+
+    pub fn set(&self, mode: ProcessLookupMode) {
+        self.0.store(mode as u8, Ordering::Relaxed);
+    }
+}
+
+/// One flow's memo of the owning-process lookup, `Arc`-shared by the
+/// [`crate::Metadata`] and every clone the routing and tracking paths
+/// make of it: the socket-table scan runs at most once per flow and a
+/// miss is remembered too (upstream memoizes the `strict` callback's
+/// result the same way).
+#[derive(Debug, Default)]
+pub struct FlowLookup {
+    /// `None` until a scan ran; `Some(None)` records the miss.
+    process: OnceLock<Option<ProcessInfo>>,
+    /// Held across a scan's run-and-record so a concurrent caller waits
+    /// out the in-flight walk and consumes its outcome instead of
+    /// walking the socket table twice for one flow (issue #974).
+    scan: tokio::sync::Mutex<()>,
+}
+
+impl FlowLookup {
+    /// The flow's recorded lookup outcome — `None` while no scan ran,
+    /// `Some(None)` after one found no owner.
+    pub fn process_outcome(&self) -> Option<&Option<ProcessInfo>> {
+        self.process.get()
+    }
+
+    /// `true` once any lookup ran, hit or miss — the demand gate then
+    /// treats a process demand as no longer actionable.
+    pub fn process_attempted(&self) -> bool {
+        self.process.get().is_some()
+    }
+
+    /// Whether a scan is running right now — the submission lock is held
+    /// and no outcome is recorded yet.
+    pub fn scan_pending(&self) -> bool {
+        self.process.get().is_none() && self.scan.try_lock().is_err()
+    }
+
+    /// The flow's one outcome: the recorded one if any, else `scan`'s —
+    /// run while the submission lock is held so a racing caller waits
+    /// and then consumes this record rather than duplicating the OS
+    /// walk. If the running caller is cancelled before it records, the
+    /// next waiter retries; no two walks ever run concurrently and the
+    /// recorded outcome is the same for every consumer.
+    pub async fn process_or_scan<F, Fut>(&self, scan: F) -> Option<ProcessInfo>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<ProcessInfo>>,
+    {
+        if let Some(outcome) = self.process.get() {
+            return outcome.clone();
+        }
+        let _permit = self.scan.lock().await;
+        if let Some(outcome) = self.process.get() {
+            return outcome.clone();
+        }
+        let info = scan().await;
+        let _ = self.process.set(info.clone());
+        info
+    }
+
+    /// Wait out a pending scan and consume the recorded outcome — `None`
+    /// when none was running, or it finished without recording (the
+    /// caller was cancelled). For consumers that must not submit a scan
+    /// of their own (the ledger's app lane): the lock handoff is what
+    /// guarantees the in-flight scan's record lands first.
+    pub async fn process_or_wait(&self) -> Option<ProcessInfo> {
+        if let Some(outcome) = self.process.get() {
+            return outcome.clone();
+        }
+        let _permit = self.scan.lock().await;
+        self.process.get().cloned().flatten()
+    }
+
+    /// Record the outcome of the flow's one lookup; first writer wins.
+    pub fn record_process(&self, info: Option<ProcessInfo>) {
+        let _ = self.process.set(info);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -184,20 +375,27 @@ mod platform {
     static INODE_MAP: OnceLock<Mutex<InodeCache>> = OnceLock::new();
 
     pub fn find_process(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
-        let (table_idx, path, ipv6) = match (network, local.is_ipv4()) {
-            (Network::Tcp, true) => (0, "/proc/net/tcp", false),
-            (Network::Tcp, false) => (0, "/proc/net/tcp6", true),
-            (Network::Udp, true) => (1, "/proc/net/udp", false),
-            (Network::Udp, false) => (1, "/proc/net/udp6", true),
+        let (table_idx, v4, v6) = match network {
+            Network::Tcp => (0, "/proc/net/tcp", "/proc/net/tcp6"),
+            Network::Udp => (1, "/proc/net/udp", "/proc/net/udp6"),
+        };
+        // An AF_INET6 socket on an IPv4 address (a client of a dual-stack
+        // listener that opened one, as Java does by default) is listed in
+        // the IPv6 table, under the IPv4-mapped address.
+        let tables: &[(&str, bool)] = if local.is_ipv4() {
+            &[(v4, false), (v6, true)]
+        } else {
+            &[(v6, true)]
         };
 
-        let table = sock_table(table_idx, path, ipv6);
-        let (inode, uid) = table
-            .get(&local.port())
-            .into_iter()
-            .flatten()
-            .find(|(addr, _, _)| addr_matches(*addr, local.ip()))
-            .map(|(_, inode, uid)| (*inode, *uid))?;
+        let (inode, uid) = tables.iter().find_map(|&(path, ipv6)| {
+            sock_table(table_idx, path, ipv6)
+                .get(&local.port())
+                .into_iter()
+                .flatten()
+                .find(|(addr, _, _)| addr_matches(*addr, local.ip()))
+                .map(|(_, inode, uid)| (*inode, *uid))
+        })?;
         trace!(inode, uid, "process_lookup: matched /proc/net entry");
         let (_pid, name, exe) = find_pid_by_inode_cached(inode)?;
         Some(ProcessInfo {
@@ -568,10 +766,14 @@ mod platform {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
     pub fn find_process(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
+        // A dual-mode AF_INET6 socket on an IPv4 address is listed in the
+        // IPv6 table, under the IPv4-mapped address.
         let pid = match (network, local.is_ipv4()) {
-            (Network::Tcp, true) => walk_tcp_table::<MIB_TCPROW_OWNER_PID>(AF_INET, local),
+            (Network::Tcp, true) => walk_tcp_table::<MIB_TCPROW_OWNER_PID>(AF_INET, local)
+                .or_else(|| walk_tcp_table::<MIB_TCP6ROW_OWNER_PID>(AF_INET6, local)),
             (Network::Tcp, false) => walk_tcp_table::<MIB_TCP6ROW_OWNER_PID>(AF_INET6, local),
-            (Network::Udp, true) => walk_udp_table::<MIB_UDPROW_OWNER_PID>(AF_INET, local),
+            (Network::Udp, true) => walk_udp_table::<MIB_UDPROW_OWNER_PID>(AF_INET, local)
+                .or_else(|| walk_udp_table::<MIB_UDP6ROW_OWNER_PID>(AF_INET6, local)),
             (Network::Udp, false) => walk_udp_table::<MIB_UDP6ROW_OWNER_PID>(AF_INET6, local),
         };
         let pid = pid?;
@@ -867,6 +1069,31 @@ mod tests {
         let info =
             find_process(Network::Udp, addr).expect("UDP IPv6 process lookup should succeed");
         assert!(!info.name.is_empty());
+    }
+
+    /// A dual-stack listener sees both kinds of IPv4 client as
+    /// `::ffff:127.0.0.1`: an AF_INET socket, and an AF_INET6 one
+    /// connected to the mapped address (Java's default). Each is found under
+    /// the IPv4 address and under the mapped one. (Windows sockets are not
+    /// dual-mode unless asked, so the AF_INET6 client cannot connect there.)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn both_kinds_of_ipv4_client_are_found() {
+        use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind("[::]:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let loopback = Ipv4Addr::LOCALHOST;
+        let ipv4 = TcpStream::connect((loopback, port)).unwrap();
+        let ipv6 = TcpStream::connect((loopback.to_ipv6_mapped(), port)).unwrap();
+        for (kind, client) in [("AF_INET", &ipv4), ("AF_INET6", &ipv6)] {
+            let port = client.local_addr().unwrap().port();
+            for ip in [IpAddr::V4(loopback), IpAddr::V6(loopback.to_ipv6_mapped())] {
+                assert!(
+                    find_process(Network::Tcp, SocketAddr::new(ip, port)).is_some(),
+                    "{kind} client looked up as {ip}"
+                );
+            }
+        }
     }
 
     #[test]

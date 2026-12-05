@@ -19,6 +19,10 @@ pub enum RuleType {
     Dscp,
     ProcessName,
     ProcessPath,
+    ProcessNameRegex,
+    ProcessPathRegex,
+    ProcessNameWildcard,
+    ProcessPathWildcard,
     Network,
     Uid,
     Match,
@@ -35,6 +39,7 @@ pub enum RuleType {
     InName,
     InType,
     InUser,
+    RematchName,
 }
 
 impl RuleType {
@@ -55,6 +60,10 @@ impl RuleType {
             RuleType::Dscp => "DSCP",
             RuleType::ProcessName => "PROCESS-NAME",
             RuleType::ProcessPath => "PROCESS-PATH",
+            RuleType::ProcessNameRegex => "PROCESS-NAME-REGEX",
+            RuleType::ProcessPathRegex => "PROCESS-PATH-REGEX",
+            RuleType::ProcessNameWildcard => "PROCESS-NAME-WILDCARD",
+            RuleType::ProcessPathWildcard => "PROCESS-PATH-WILDCARD",
             RuleType::Network => "NETWORK",
             RuleType::Uid => "UID",
             RuleType::Match => "MATCH",
@@ -71,7 +80,96 @@ impl RuleType {
             RuleType::InName => "IN-NAME",
             RuleType::InType => "IN-TYPE",
             RuleType::InUser => "IN-USER",
+            RuleType::RematchName => "REMATCH-NAME",
         }
+    }
+
+    /// mihomo's `RuleType.String()` (`constant/rule.go`): the name the
+    /// REST API reports in `/rules` and a connection's `rule`, and which
+    /// dashboards display and filter on.
+    pub fn mihomo_name(self) -> &'static str {
+        match self {
+            RuleType::Domain => "Domain",
+            RuleType::DomainSuffix => "DomainSuffix",
+            RuleType::DomainKeyword => "DomainKeyword",
+            RuleType::DomainRegex => "DomainRegex",
+            RuleType::DomainWildcard => "DomainWildcard",
+            RuleType::GeoSite => "GeoSite",
+            RuleType::GeoIp => "GeoIP",
+            RuleType::SrcGeoIp => "SrcGeoIP",
+            RuleType::IpAsn => "IPASN",
+            RuleType::SrcIpAsn => "SrcIPASN",
+            RuleType::IpCidr => "IPCIDR",
+            RuleType::SrcIpCidr => "SrcIPCIDR",
+            RuleType::IpSuffix => "IPSuffix",
+            RuleType::SrcIpSuffix => "SrcIPSuffix",
+            RuleType::SrcPort => "SrcPort",
+            RuleType::DstPort => "DstPort",
+            RuleType::InPort => "InPort",
+            RuleType::InUser => "InUser",
+            RuleType::InName => "InName",
+            RuleType::InType => "InType",
+            RuleType::ProcessName => "ProcessName",
+            RuleType::ProcessPath => "ProcessPath",
+            RuleType::ProcessNameRegex => "ProcessNameRegex",
+            RuleType::ProcessPathRegex => "ProcessPathRegex",
+            RuleType::ProcessNameWildcard => "ProcessNameWildcard",
+            RuleType::ProcessPathWildcard => "ProcessPathWildcard",
+            RuleType::Match => "Match",
+            RuleType::RuleSet => "RuleSet",
+            RuleType::Network => "Network",
+            RuleType::Dscp => "DSCP",
+            RuleType::Uid => "Uid",
+            RuleType::SubRule => "SubRules",
+            RuleType::And => "AND",
+            RuleType::Or => "OR",
+            RuleType::Not => "NOT",
+            RuleType::RematchName => "RematchName",
+        }
+    }
+
+    /// The type for a mihomo API name ([`Self::mihomo_name`]), so a rule
+    /// read back from `GET /rules` (`DomainSuffix,…`) parses again.
+    pub fn from_mihomo_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Domain" => RuleType::Domain,
+            "DomainSuffix" => RuleType::DomainSuffix,
+            "DomainKeyword" => RuleType::DomainKeyword,
+            "DomainRegex" => RuleType::DomainRegex,
+            "DomainWildcard" => RuleType::DomainWildcard,
+            "GeoSite" => RuleType::GeoSite,
+            "GeoIP" => RuleType::GeoIp,
+            "SrcGeoIP" => RuleType::SrcGeoIp,
+            "IPASN" => RuleType::IpAsn,
+            "SrcIPASN" => RuleType::SrcIpAsn,
+            "IPCIDR" => RuleType::IpCidr,
+            "SrcIPCIDR" => RuleType::SrcIpCidr,
+            "IPSuffix" => RuleType::IpSuffix,
+            "SrcIPSuffix" => RuleType::SrcIpSuffix,
+            "SrcPort" => RuleType::SrcPort,
+            "DstPort" => RuleType::DstPort,
+            "InPort" => RuleType::InPort,
+            "InUser" => RuleType::InUser,
+            "InName" => RuleType::InName,
+            "InType" => RuleType::InType,
+            "ProcessName" => RuleType::ProcessName,
+            "ProcessPath" => RuleType::ProcessPath,
+            "ProcessNameRegex" => RuleType::ProcessNameRegex,
+            "ProcessPathRegex" => RuleType::ProcessPathRegex,
+            "ProcessNameWildcard" => RuleType::ProcessNameWildcard,
+            "ProcessPathWildcard" => RuleType::ProcessPathWildcard,
+            "Match" => RuleType::Match,
+            "RuleSet" => RuleType::RuleSet,
+            "Network" => RuleType::Network,
+            "DSCP" => RuleType::Dscp,
+            "Uid" => RuleType::Uid,
+            "SubRules" => RuleType::SubRule,
+            "AND" => RuleType::And,
+            "OR" => RuleType::Or,
+            "NOT" => RuleType::Not,
+            "RematchName" => RuleType::RematchName,
+            _ => return None,
+        })
     }
 }
 
@@ -93,6 +191,10 @@ impl fmt::Display for RuleType {
             RuleType::Dscp => write!(f, "DSCP"),
             RuleType::ProcessName => write!(f, "PROCESS-NAME"),
             RuleType::ProcessPath => write!(f, "PROCESS-PATH"),
+            RuleType::ProcessNameRegex => write!(f, "PROCESS-NAME-REGEX"),
+            RuleType::ProcessPathRegex => write!(f, "PROCESS-PATH-REGEX"),
+            RuleType::ProcessNameWildcard => write!(f, "PROCESS-NAME-WILDCARD"),
+            RuleType::ProcessPathWildcard => write!(f, "PROCESS-PATH-WILDCARD"),
             RuleType::Network => write!(f, "NETWORK"),
             RuleType::Uid => write!(f, "UID"),
             RuleType::Match => write!(f, "MATCH"),
@@ -109,6 +211,7 @@ impl fmt::Display for RuleType {
             RuleType::InName => write!(f, "IN-NAME"),
             RuleType::InType => write!(f, "IN-TYPE"),
             RuleType::InUser => write!(f, "IN-USER"),
+            RuleType::RematchName => write!(f, "REMATCH-NAME"),
         }
     }
 }
@@ -130,13 +233,27 @@ pub struct RuleMatchHelper;
 pub enum TargetCheck {
     /// The adapter resolves and may carry this connection.
     Usable,
-    /// Absent from the registry, or present but incapable for this
-    /// connection class (e.g. no UDP support on a UDP flow) — the rule is
-    /// skipped with a warning, mihomo's `continue`.
+    /// Absent from the registry — the rule is skipped with a warning,
+    /// mihomo's `continue` (issue #513 continue-on-missing semantics).
     Missing,
+    /// Present in the registry but incapable for this connection class —
+    /// today only a `dialer-proxy` chain over a non-transparent inner
+    /// reports it, on a UDP flow. Unlike [`Missing`], the scan stops *on*
+    /// the match rather than sliding past it: a chain the operator pinned
+    /// cannot be silently replaced by a later rule's target, so the
+    /// connection fails at the dial (issue #969).
+    ///
+    /// [`Missing`]: TargetCheck::Missing
+    Unusable,
     /// The adapter unwraps to the `PASS` built-in — the rule is skipped
     /// silently (upstream `continue GetRules` on `C.Pass`).
     Pass,
+    /// The adapter unwraps to a `type: rematch` control outbound — the
+    /// match is terminal for this pass but commits a routing re-entry:
+    /// the leaf's `target-rematch-name`/`target-sub-rule` are applied to
+    /// the metadata and the rule scan restarts (issue #974, mihomo's
+    /// `C.Rematch` unwrap verdict).
+    Rematch,
 }
 
 /// Registry probe consulted by the match engines for every matched rule.
@@ -157,6 +274,12 @@ pub trait TargetProbe {
     fn is_pass_rule(&self, _name: &str) -> bool {
         false
     }
+    /// Whether rule `rule_index` takes part in matching. A disabled rule
+    /// (mihomo `PATCH /rules/disable`) is skipped like a PASS target:
+    /// silently, and the scan continues with the next rule.
+    fn rule_enabled(&self, _rule_index: usize) -> bool {
+        true
+    }
 }
 
 /// Convenience adapter for tests and the legacy call sites: a plain
@@ -174,11 +297,60 @@ impl<F: Fn(&str) -> bool> TargetProbe for F {
     }
 }
 
+/// Which metadata demands a staged rule evaluation may still ask the
+/// caller to materialize — the rule-side view of the tunnel's demand
+/// gate (issue #974 conditional `SUB-RULE`).
+///
+/// A [`MatchDemand::NONE`] context means "evaluate with what you have":
+/// a predicate that would need missing metadata simply reads as false.
+/// `ip`/`process` report whether the engine's enrichment loop can
+/// actually fulfill that demand — the tunnel folds the flow's one-shot
+/// lookup memo into the flag, so an already-attempted miss cannot be
+/// re-requested.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MatchDemand {
+    /// The caller can resolve `metadata.host` into `dst_ip`.
+    pub ip: bool,
+    /// The caller can run the flow's one OS process lookup.
+    pub process: bool,
+}
+
+impl MatchDemand {
+    /// No enrichment available — every demand evaluates as unactionable.
+    pub const NONE: Self = Self {
+        ip: false,
+        process: false,
+    };
+
+    /// `dst_ip` is absent but resolvable: `host` is the name enrichment
+    /// resolves (`sniff_host` alone does not qualify).
+    pub fn needs_ip(&self, metadata: &Metadata) -> bool {
+        self.ip && metadata.dst_ip.is_none() && !metadata.host.is_empty()
+    }
+
+    /// Process info is absent but discoverable: the source socket tuple
+    /// a lookup needs exists. Process-granular, like the tunnel's gate —
+    /// a UID-only rule and a name rule share the same demand.
+    pub fn needs_process(&self, metadata: &Metadata) -> bool {
+        self.process
+            && metadata.process.is_empty()
+            && metadata.src_ip.is_some()
+            && metadata.src_port != 0
+    }
+}
+
 pub trait Rule: Send + Sync {
     fn rule_type(&self) -> RuleType;
     fn match_metadata(&self, metadata: &Metadata, helper: &RuleMatchHelper) -> bool;
     fn adapter(&self) -> &str;
     fn payload(&self) -> &str;
+    /// mihomo's `GetRecodeSize`: the number of records backing this rule —
+    /// a provider set's length, a GEOIP country's range count. `-1` when
+    /// the rule has no backing record set, which is what `GET /rules`
+    /// reports as `size`.
+    fn size(&self) -> i64 {
+        -1
+    }
     fn should_resolve_ip(&self) -> bool {
         false
     }

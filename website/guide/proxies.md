@@ -50,7 +50,7 @@ Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vme
 | `password` | string | ✓ | — | |
 | `cipher` | string | ✓ | — | e.g. `aes-256-gcm`, `chacha20-ietf-poly1305` |
 | `udp` | bool | | `false` | Enable UDP relay |
-| `plugin` | string | | — | `obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel` (built-in, no external binary) |
+| `plugin` | string | | — | `obfs`/`simple-obfs` (behind `ss-obfs`), `v2ray-plugin` (behind `ss-v2ray-plugin`); `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel` (built-in, no external binary — each behind its same-named Cargo feature: all ship in `full`/default builds, `minimal` ships `ss-obfs` only; enable with `--features <name>`, see the [feature-flags table](https://github.com/madeye/meow-rs/blob/main/docs/specs/cargo-feature-flags.md). A name the build lacks still loads, but the node stays unavailable and every dial through it fails with "not compiled into this build") |
 | `plugin-opts` | string \| map | | — | Plugin options |
 
 ```yaml
@@ -69,7 +69,8 @@ Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vme
 
 `gost-plugin` runs in-process too — a WebSocket transport with optional
 TLS and smux. Upstream defaults apply: `host` defaults to `bing.com` and
-`mux` to `true` (a fresh smux session per connection).
+`mux` to `true` (a fresh smux session per connection; the `gost-plugin`
+feature pulls `mux` in, so that default always works).
 
 ```yaml
 - name: ss-gost
@@ -223,7 +224,36 @@ exactly as upstream (upstream itself flattens `nodelay` to a bool).
 | `password` | string | ✓ | — | |
 | `sni` | string | | server addr | TLS SNI |
 | `skip-cert-verify` | bool | | `false` | Disable cert validation |
-| `udp` | bool | | `false` | UDP relay over the TLS tunnel |
+| `udp` | bool | | `false` | Native UDP relay over the TLS tunnel |
+| `network` | string | | `tcp` | `tcp` or `ws` |
+| `ws-opts` | map | | — | WebSocket options (`network: ws` only) |
+
+For `network: ws`, `ws-opts` supports `path` (default `/`), a string-valued
+`headers` map, `max-early-data` (default `0`, capped at 2048), and
+`early-data-header-name` (default `Sec-WebSocket-Protocol`). The HTTP `Host`
+defaults to the explicit non-empty `sni`, then to `server`; set
+`headers.Host` to override it. TLS ALPN defaults to `http/1.1` on this
+transport.
+
+```yaml
+- name: trojan-wss
+  type: trojan
+  server: edge.example.com
+  port: 443
+  password: example-password
+  sni: tls.example.com
+  network: ws
+  ws-opts:
+    path: /trojan
+    headers:
+      Host: cdn.example.com
+```
+
+Early data stays disabled by default. Enabling it places Trojan bytes in an
+HTTP upgrade header, where TLS-terminating intermediaries can log a password
+digest. Stock mihomo inbound also omits the `Sec-WebSocket-Protocol` echo
+required for the default early-data mode; use `max-early-data: 0` with that
+combination. Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented.
 
 ---
 
@@ -242,7 +272,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | `skip-cert-verify` | bool | | `false` | |
 | `alpn` | list | | `[]` | e.g. `[h2, http/1.1]` |
 | `network` | string | | `tcp` | `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` |
-| `client-fingerprint` | string | | — | uTLS profile (required for REALITY, where it shapes the ClientHello — see below) |
+| `client-fingerprint` | string | | — | uTLS profile (required for REALITY, where it shapes the ClientHello — see below). Omitted = inherit `global-client-fingerprint` |
 | `flow` | string | | — | `xtls-rprx-vision` (needs `network: tcp` + TLS or REALITY, and the `vless-vision` feature) |
 | `encryption` | string | | `none` | Must be `none`/empty |
 | `reality-opts` | map | | — | REALITY config (see below) |
@@ -257,7 +287,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | --- | --- | --- | --- |
 | `public-key` | string | ✓ | Base64url X25519 public key (32 bytes) |
 | `short-id` | string | | Hex, ≤ 8 bytes (zero-padded) |
-| `support-x25519mlkem768` | bool | | Hybrid key-agreement flag |
+| `support-x25519mlkem768` | bool | | Default `false`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`) |
 
 ```yaml
 - name: vless-reality
@@ -273,12 +303,18 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
     short-id: "0123abcd"
 ```
 
+meow reports a `ClientVer` tracking a current Xray release (26.10.31). A
+server pinning `maxClientVer` below that — or `minClientVer` above it —
+diverts the handshake to `dest`; the dial then fails with a REALITY
+authentication error rather than silently connecting to the wrong target.
+
 ### Transport options
 
-These sub-blocks apply to VLESS (and, where noted, VMess) when `network` selects them:
+These sub-blocks apply to VLESS (and, where noted, VMess or Trojan) when `network` selects them:
 
-- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr),
-  `max-early-data`, `early-data-header-name`.
+- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr
+  for VLESS/VMess, and to the effective SNI for Trojan), `max-early-data`,
+  `early-data-header-name`.
 - **`grpc-opts`** — `grpc-service-name` (default `GunService`).
 - **`h2-opts`** — `path` (default `/`), `host` list (authorities, must be non-empty).
 - **`http-upgrade-opts`** — `path` (default `/`), `host`, extra `headers`.
@@ -331,7 +367,7 @@ AEAD VMess outbound (legacy `alterId` header mode is gone — `alterId` is coerc
 
 ## Hysteria2 — `hysteria2`
 
-QUIC-based, with Salamander obfuscation and port hopping.
+QUIC-based, with Salamander or Gecko obfuscation and port hopping.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -342,8 +378,10 @@ QUIC-based, with Salamander obfuscation and port hopping.
 | `skip-cert-verify` | bool | | `false` | |
 | `udp` | bool | | `true` | |
 | `up` / `down` | string \| u64 | | `0` | Bandwidth, e.g. `"30 Mbps"` |
-| `obfs` | string | | — | `salamander` (`gecko` errors) |
+| `obfs` | string | | — | `salamander` or `gecko` |
 | `obfs-password` | string | | — | Required when `obfs` is set |
+| `obfs-min-packet-size` | u16 | | `512` | Gecko only: smallest padded handshake datagram, in bytes |
+| `obfs-max-packet-size` | u16 | | `1200` | Gecko only: largest padded handshake datagram, at most `2048` |
 | `ports` | string | | — | Port-hop set, e.g. `443`, `443-445`, `all` |
 | `hop-interval` | string \| u64 | | — | Seconds, e.g. `5` or `5-30` |
 | `fingerprint` | string | | — | Pinned cert SHA-256 (hex or base64) |
@@ -379,8 +417,20 @@ Obfuscated-TLS outbound (requires the `anytls` feature).
 | `port` | u16 | ✓ | — | |
 | `password` | string | ✓ | — | |
 | `sni` | string | | — | |
-| `skip-cert-verify` | bool | | `false` | |
+| `skip-cert-verify` | bool | | `false` | Ignored when `fingerprint` or `name-cert-verify` is set |
+| `fingerprint` | string | | — | Pinned cert SHA-256 of the DER (hex, `:` separators and case optional). A leaf match is the identity; a CA match verifies the leaf under it plus the name |
+| `name-cert-verify` | string | | — | Verify the certificate for this name instead of `sni` (SNI unchanged) |
+| `client-fingerprint` | string | | — | uTLS profile shaping the ClientHello (`none` = default) |
+| `alpn` | list | | — | ALPN protocols, offered in order |
 | `udp` | bool | | `false` | Enable UDP relay (sing-box udp-over-tcp v2) |
+
+Unsupported mihomo options: an enabled `ech-opts` and `certificate` /
+`private-key` (client certificate) are refused at config load, since
+ignoring them would send the SNI in the clear or skip client auth
+(`ech-opts: {enable: false}` is accepted). `shadow-tls-opts`, `restls-opts`,
+`jls-opts`, `client-metadata`, `idle-session-check-interval`,
+`idle-session-timeout`, `min-idle-session` and `disable-reuse` are ignored
+with a load-time warning naming them.
 
 ---
 
@@ -419,6 +469,31 @@ A configurable direct outbound. Useful to pin specific DNS servers for a route.
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `dns` | string \| list | | — | Per-proxy DNS servers as `IP:port`, e.g. `192.168.1.1:53` |
+
+---
+
+## Rematch — `rematch`
+
+A control outbound, not a transport: it carries no `server`/`port` and never
+opens a socket. When a [rule](./rules#rematch-routing) selects it, the flow
+re-enters the rule scan with the named fields applied.
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `target-rematch-name` | string | * | — | Stamps the flow's `rematchName` marker — what `REMATCH-NAME` rules compare. `""` clears the marker |
+| `target-sub-rule` | string | * | — | Makes the named `sub-rules:` block the active list. `""` returns to the top-level rules |
+
+\* At least one of the two is required. Omitted or `null` leaves the
+corresponding field unchanged; strings are used verbatim (quote numbers).
+`udp:` and socket options are ignored, and `dialer-proxy` is rejected — there
+is no connection to carry it.
+
+```yaml
+- name: inspect
+  type: rematch
+  target-rematch-name: stage1
+  target-sub-rule: second-pass
+```
 
 ---
 

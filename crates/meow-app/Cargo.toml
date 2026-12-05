@@ -28,8 +28,17 @@ external-ui-download = ["meow-config/external-ui-download"]
 # Persistent logbook (ADR-0014): bundles SQLite. In `full`; excluded from
 # `minimal` (ADR-0007 binary-size caps), where `GET /logbook` reports it off.
 logbook = ["meow-common/logbook"]
+# Persistent per-day traffic by host, policy and interface (`GET
+# /traffic/ledger`, ADR-0015): the logbook's SQLite plus the public-suffix
+# list. In `full`; excluded from `minimal` (ADR-0007 binary-size caps).
+traffic-ledger = ["meow-common/traffic-ledger"]
 # Heap profiling via dhat crate — swaps global allocator; never enable in production.
 dhat-heap = ["dhat"]
+# mimalloc global allocator — opt-in, meant for musl static builds where the
+# stock allocator retains freed pages under churn (probe/provider refresh
+# ratchets RSS to hundreds of MB on long uptimes). No-ops outside of the
+# allocator swap; mutually exclusive with dhat-heap by cfg in main.rs.
+alloc-mimalloc = ["dep:mimalloc"]
 
 # Protocol features — forwarded to meow-proxy and meow-config
 ss = ["meow-config/ss", "meow-proxy/ss"]
@@ -58,13 +67,38 @@ ech-tls-tunnel = [
 ]
 # sing-mux multiplexing (in `full`; excluded from `minimal` per ADR-0007).
 mux = ["meow-config/mux", "meow-proxy/mux"]
+# Public-suffix-list eTLD+1 keys for load-balance `consistent-hashing`
+# (~500 KB); `minimal` keys on the last two labels instead (ADR-0007).
+public-suffix = ["meow-proxy/public-suffix"]
 # In-process kcptun SS-plugin client (issue #533) — in `full`; excluded
 # from `minimal` alongside `mux` (ADR-0007 binary-size caps).
 kcptun = ["meow-config/kcptun", "meow-proxy/kcptun"]
+# Built-in SIP003 plugin transports on the `ss` outbound — each implies
+# `ss`; in `full`/`default`. `minimal` carries `ss-obfs` only (the
+# dominant SIP003 transport); the rest stay out (ADR-0007 size caps).
+ss-obfs = ["ss", "meow-config/ss-obfs", "meow-proxy/ss-obfs"]
+ss-v2ray-plugin = ["ss", "meow-config/ss-v2ray-plugin", "meow-proxy/ss-v2ray-plugin"]
+shadow-tls = ["ss", "meow-config/shadow-tls", "meow-proxy/shadow-tls"]
+restls = ["ss", "meow-config/restls", "meow-proxy/restls"]
+jls = ["ss", "meow-config/jls", "meow-proxy/jls"]
+gost-plugin = ["ss", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
+# WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
+# boringtun over smoltcp; in `full` so release binaries carry it,
+# excluded from `minimal` (ADR-0007 binary-size caps).
+wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]
 dns-encrypted = ["meow-dns/encrypted"]
+# HTTP/2 for DoH upstreams (meow-dns `doh-h2`; without it DoH speaks
+# HTTP/1.1 only). In `full`; excluded from `minimal`, where it would be the
+# first code to actually link `h2` into the binary — the crate is already
+# in the dependency graph via meow-config's `meow-transport/{grpc,h2,xhttp}`
+# features but dead-stripped today (ADR-0007 binary-size caps).
+dns-doh-h2 = ["meow-dns/doh-h2"]
+# DNS over QUIC (`quic://`) and DoH over HTTP/3 (`dns.prefer-h3` / `?h3=`).
+# In the `full` bundle; `minimal` leaves quiche out (ADR-0007 size caps).
+dns-quic = ["meow-config/dns-quic", "meow-dns/quic-dns"]
 
 # Listener features — forwarded to meow-listener
 listener-http = ["meow-listener/listener-http"]
@@ -74,18 +108,49 @@ listener-mixed = ["meow-listener/listener-mixed"]
 # TUN inbound (issue #326) — transparent proxy without a tproxy/REDIRECT
 # firewall; the only transparent-proxy mode available on Windows.
 listener-tun = ["meow-listener/listener-tun", "meow-api/listener-tun"]
-# Shadowsocks encrypted-server inbound. Fully opt-in: excluded from `full`
-# and `minimal` (server scenario; ADR-0007 binary-size caps) — enable with
-# an explicit `--features listener-shadowsocks`.
+# lwIP memory from libc malloc on demand instead of ~3.2 MB of static
+# pools in .bss (meow-lwip `libc-malloc`). Off in every bundle; for
+# memory-tight Linux devices.
+lwip-libc-malloc = ["meow-listener/lwip-libc-malloc"]
+# The `external-controller-tls` HTTPS endpoint — BoringSSL acceptor,
+# handshake driver and axum's `http2` server (issue #974). In `full`;
+# excluded from `minimal` (ADR-0007 binary-size caps), where a configured
+# endpoint parses fine and startup warns it is not compiled into this
+# build instead of binding.
+api-tls = ["meow-api/api-tls"]
+# Shadowsocks encrypted-server inbound. In `full` (about 200 KiB on
+# x86_64; the `shadowsocks` crate is already there for the `ss` outbound).
+# Not in `minimal`: it would take half the room left under that bundle's
+# 8 MiB aarch64 cap (ADR-0007).
 listener-shadowsocks = ["meow-listener/listener-shadowsocks"]
+# WireGuard *inbound* (`listeners: - type: wireguard`): meow is the WG
+# responder over one UDP socket with a static peer table — semantically
+# a TUN inbound carried over WireGuard. Pulls the whole WG feature set
+# (the `wireguard` feature below carries the config-side self-key check
+# and the outbound adapter with it — the inbound needs the same vendored
+# noise crate either way).
+listener-wireguard = ["meow-listener/listener-wireguard", "wireguard"]
+# AnyTLS server inbound (`listeners: - type: anytls`): BoringSSL TLS
+# termination, multi-user auth, v1/v2 session routing through the tunnel
+# (TCP + UoT v2 UDP). In `full`; `minimal` leaves it out (ADR-0007).
+listener-anytls = ["meow-listener/listener-anytls"]
+# VLESS server inbound (`listeners: - type: vless`) with XTLS Vision:
+# standard TLS 1.3 or REALITY outer termination, UUID auth and TCP tunnel
+# routing. In `full`; `minimal` leaves it out (ADR-0007).
+listener-vless = ["meow-listener/listener-vless"]
 
 # Convenience bundles
-minimal = ["ss", "trojan", "dns-server", "listener-mixed"]
+minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "ech-tls-tunnel", "mux", "kcptun",
-    "dns-server", "dns-encrypted",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
+    "shadow-tls", "restls", "jls", "gost-plugin",
+    "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
+    "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",
+    "api-tls",
     "logbook",
+    "traffic-ledger",
+    "public-suffix",
 ]
 
 [[bin]]
@@ -105,19 +170,45 @@ meow-rules = { workspace = true }
 meow-tunnel = { workspace = true }
 meow-listener = { workspace = true, default-features = false }
 meow-dns = { workspace = true, default-features = false }
-meow-api = { workspace = true }
+# default-features = false: meow-api defaults its `api-tls` endpoint on,
+# which would re-add the HTTPS controller's BoringSSL/h2 code to `minimal`
+# — the app-side `api-tls` feature (in `full`) forwards it explicitly.
+meow-api = { workspace = true, default-features = false }
 meow-proxy = { workspace = true, default-features = false }
 base64 = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
+tracing-log = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
-serde_yaml = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
 libc = "0.2"
+log = "0.4"
 dhat = { workspace = true, optional = true }
+same-file = { workspace = true }
+
+# mimalloc semantics (see main.rs for the matching code gate):
+# - musl targets: non-optional dep, allocator is ALWAYS on — the retained-page
+#   churn-ratchet this fixes is musl's allocator, so every musl build carries
+#   the fix with zero operator action.
+# - other linux/android: opt-in via --features alloc-mimalloc (glibc's malloc
+#   already returns freed memory; the swap is a deployment choice there).
+# v2 line pinned deliberately: libmimalloc-sys 0.1.49+ vendors mimalloc v3,
+# whose 3.3.x has a multi-threaded heap-corruption SIGSEGV upstream
+# (microsoft/mimalloc#1287) — wrong gamble for a long-running tokio daemon.
+# The v2 feature selects the vendored v2 source; a sys crate that drops the
+# flag fails to resolve loudly rather than silently shipping v3, while the
+# Cargo.lock pin on libmimalloc-sys is the actual version guarantee.
+# No `override` feature: on musl static links it collides with musl's own
+# malloc symbol (microsoft/mimalloc#243); C deps like BoringSSL keep musl
+# malloc, only the Rust heap moves to mimalloc.
+[target.'cfg(all(any(target_os = "linux", target_os = "android"), target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1", features = ["v2"] }
+
+[target.'cfg(all(any(target_os = "linux", target_os = "android"), not(target_env = "musl")))'.dependencies]
+mimalloc = { version = "0.1", optional = true, features = ["v2"] }
 
 [target.'cfg(windows)'.dependencies]
 tracing-appender = "0.2.5"
@@ -127,7 +218,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = "3"
-serde_yaml = { workspace = true }
+zstd = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
 base64 = { workspace = true }
 meow-config = { workspace = true }
 meow-rules = { workspace = true }
@@ -136,6 +229,12 @@ maxminddb = { workspace = true }
 libc = "0.2"
 async-trait = { workspace = true }
 smol_str = { workspace = true }
+meow-transport = { workspace = true, features = ["reality"] }
+x25519-dalek = { workspace = true }
+rcgen = "0.13"
+tokio-tungstenite = { workspace = true }
+http = { workspace = true }
+futures-util = { workspace = true }
 
 [lints]
 workspace = true

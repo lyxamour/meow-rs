@@ -5,6 +5,8 @@ members = [
     "crates/meow-trie",
     "crates/meow-anytls",
     "crates/meow-lwip",
+    "crates/meow-wireguard",
+    "crates/meow-wgstack",
     "crates/meow-dns",
     "crates/meow-rules",
     "crates/meow-transport",
@@ -15,6 +17,7 @@ members = [
     "crates/meow-config",
     "crates/meow-app",
     "crates/meow-bench",
+    "crates/meow-cli",
 ]
 
 [profile.release]
@@ -23,6 +26,22 @@ strip = true
 codegen-units = 1
 panic = "abort"
 opt-level = "z"
+
+# smoltcp's per-byte hot loops (IP/TCP checksum, TCP state processing) are
+# ~40% of the WireGuard data-plane thread under `opt-level = "z"` (measured
+# via `sample` on the perf-7 rig). Compile just this dependency for speed.
+[profile.release.package.smoltcp]
+opt-level = 3
+
+# quiche's packet/STREAM frame processing is the hysteria2 data-plane hot
+# path; shadowsocks' AEAD is on every SS packet (and every front-hopped
+# QUIC datagram under `dialer-proxy`). Same `opt-level = "z"` penalty,
+# same single-crate exemption as smoltcp above.
+[profile.release.package.quiche]
+opt-level = 3
+
+[profile.release.package.shadowsocks]
+opt-level = 3
 
 # Profile for dhat heap profiling — keeps debug symbols, no strip, no LTO.
 [profile.dhat]
@@ -33,9 +52,13 @@ debug = 1
 opt-level = 1
 
 [workspace.package]
-version = "0.26.1"
+version = "0.30.0"
 edition = "2021"
-rust-version = "1.89"
+# MSRV floor: smoltcp 0.13 (see below) declares rust-version 1.91 and is a
+# non-optional dep of always-built meow-wgstack, so 1.91 is the honest
+# workspace floor — the rust-toolchain.toml pin (1.98.1) already exceeds
+# it, and the msrv CI leg reads this field.
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/meow-rs/meow-rs"
 homepage = "https://meow-rs.github.io/meow-rs/"
@@ -79,7 +102,21 @@ tokio-util = { version = "0.7", features = ["compat"] }
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# serde-saphyr is the YAML backend: a pure-Rust (`#![forbid(unsafe_code)]`)
+# serde implementation over the `granit-parser` event parser. It replaces
+# `serde_norway`/`unsafe-libyaml-norway` (themselves a fork arrangement for
+# RUSTSEC-2024-0449, the archived `unsafe-libyaml` c2rust backend), so no
+# libyaml-descended crate remains in the tree at all.
+# Pinned exactly: `meow-config`'s `yaml_tree` composes saphyr's internal
+# `__yaml_tagged`/`__yaml_spanned` newtype protocols and synthesized
+# field orders to capture per-node tags and source locations. Those
+# internals are not a stability surface — even a 2.0.x patch could move
+# them — so the bump is always deliberate.
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+# Order-preserving map for `dns.nameserver-policy` — the YAML document
+# order IS the lookup priority (mihomo `parseNameServerPolicy` parity), so
+# a plain `HashMap` cannot carry it. `serde` deserializes in document order.
+indexmap = { version = "2.14", features = ["serde"] }
 
 # Networking
 # anytls is vendored in-tree as `crates/meow-anytls` (lib name `anytls_rs`).
@@ -99,11 +136,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 # `boring` crate's vendored copy via `boringssl-boring-crate`, so no rustls and
 # no second crypto lib. `qlog` off; congestion control + h3 are in defaults.
 quiche = { version = "0.30", default-features = false, features = ["boringssl-boring-crate"] }
-# The Mozilla roots every TLS verify path trusts. meow never reads the OS
-# store, so a root distrust only reaches users through this floor: 1.0.10
-# drops emSign ECC Root CA - G3 after the eMudhra intermediate key
-# compromise (Mozilla bug 2083449).
+# The Mozilla roots every TLS verify path trusts. Outbound proxy TLS never
+# reads the OS store, so a root distrust only reaches those connections
+# through this floor: 1.0.10 drops emSign ECC Root CA - G3 after the
+# eMudhra intermediate key compromise (Mozilla bug 2083449). Internal HTTPS
+# (`MEOW_HTTP_SYSTEM_CA=true`) may add a native-store snapshot on top;
+# BoringSSL still verifies, and the distrust callback still runs.
 webpki-root-certs = "1.0.10"
+# Loads OS trust anchors for the internal-HTTPS opt-in above. Certificate
+# bytes only — not a production rustls verifier. Optional under
+# meow-transport's `tls` feature (ADR-0001: transport stays a leaf).
+rustls-native-certs = "0.8"
 
 # DNS — only hickory-proto for wire-format encode/decode; the upstream
 # transport (UDP/TCP/DoT/DoH) is implemented in-tree in `meow-dns::client`
@@ -111,7 +154,10 @@ webpki-root-certs = "1.0.10"
 # (Android `protect()`).
 hickory-proto = "0.26"
 
-# Web framework
+# Web framework — `http2` is deliberately NOT enabled here: it is
+# meow-api's `api-tls` feature that turns it on for the
+# `external-controller-tls` endpoint, so builds without the endpoint
+# never carry the h2 server code (issue #974).
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
@@ -128,6 +174,24 @@ lru = "0.18"
 # IP handling
 ipnet = "2"
 
+# Userspace TCP/IP for the WireGuard outbound (#899) — a different stack
+# from lwIP: the WG pump owns it single-threaded inside a dedicated actor
+# thread, driving Interface::poll off plain mpsc channels. `medium-ip`
+# gives the L3 (no-Ethernet) device; `std` supplies smoltcp's clock.
+# 0.13.1 fixes a listen-SYN panic, a SACK seq overflow panic and stale
+# `poll_at` timestamps; 0.13's #1059 makes `poll` itself exhaust socket
+# egress, which our `poll_burst` loop keeps bounded on its own budget.
+# 0.13 requires rustc 1.91 — the workspace floor above moved with it.
+smoltcp = { version = "0.13", default-features = false, features = [
+    "std",
+    "log",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+] }
+
 # TUN inbound (issue #326) — cross-platform L3 device + userspace TCP/IP
 # stack + route table control. Optional; pulled in only by meow-listener's
 # `listener-tun` feature. The stack is madeye/lwip (lwIP), not smoltcp:
@@ -137,7 +201,7 @@ tun-rs = { version = "2.8", features = ["async_tokio"] }
 # poll_next UAF / poll_flush deadlock / FIN_WAIT_2 leak / livelock fixes that
 # upstream `lwip` lacks. Registry version, not a `git =` pin — crates.io
 # forbids git deps in a published manifest (see docs/RELEASING.md).
-lwip = { package = "meow-lwip", path = "crates/meow-lwip", version = "0.26.1" }
+lwip = { package = "meow-lwip", path = "crates/meow-lwip", version = "0.30.0" }
 route_manager = "0.2"
 
 # Crypto
@@ -157,7 +221,14 @@ subtle = "2"
 # All pure-Rust RustCrypto/dalek crates, gated behind `vless-encryption`.
 blake3 = "1"
 ml-kem = { version = "0.3", features = ["getrandom"] }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+# x25519-dalek 3 rides curve25519-dalek 5 (≥5.1.0, RUSTSEC-2026-0620). Its
+# `random_from_rng` constructors are generic over rand_core 0.10 traits —
+# incompatible with meow-wireguard's rand_core 0.6 pin — so the noise
+# handshake's ephemeral keygen uses the `getrandom`-backed `random()`
+# constructors instead of wiring a second rand lineage into that crate. 3.0
+# dropped the manual `Zeroize` impls — secrets are zeroized on drop, and only
+# with the `zeroize` feature (an upstream default we keep enabled).
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "reusable_secrets", "getrandom", "zeroize"] }
 ctr = "0.9"
 # Snell uses Argon2id (t=3, m=8 KiB, p=1) as its KDF; its AEAD, like
 # VMess's and VLESS encryption's, is BoringSSL's (meow-proxy `src/aead.rs`).
@@ -165,6 +236,7 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 
 # Logging
 tracing = "0.1"
+tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Time (used directly by meow-api log timestamps; formatting feature enabled)
@@ -185,12 +257,18 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # Regex
 regex = "1"
+# Regex with look-around for user-supplied `filter`/`exclude-filter`
+# patterns (mihomo parity; the plain `regex` crate rejects `(?!)` etc.)
+fancy-regex = "0.16"
 
 # Byte manipulation
 bytes = "1"
 
 # Compression (mrs geosite / rule-provider binary format)
-zstd = "0.13"
+# default-features=false drops the "legacy" (v0.1-v0.7 frame decoders),
+# "arrays" and "zdict_builder" features — meow only uses stream::Decoder/
+# Encoder and encode_all on current-version frames (ADR-0007 size trim).
+zstd = { version = "0.14", default-features = false }
 
 # Randomness
 rand = "0.9"
@@ -214,6 +292,10 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 
 # HTTP types
 http = "1"
+
+# Same-file detection (dev+ino / volume+file-index) — convert-ruleset's
+# source/output guard; already in the lock via walkdir.
+same-file = "1"
 
 # Temporary files (tests)
 tempfile = "3"
@@ -256,23 +338,33 @@ proptest = "1"
 # Workspace crates
 # default-features = false on feature-gated crates so each consumer controls
 # which optional protocols/listeners are compiled (M2.E feature-flag infra).
-meow-common = { path = "crates/meow-common", version = "0.26.1" }
-meow-trie = { path = "crates/meow-trie", version = "0.26.1" }
+meow-common = { path = "crates/meow-common", version = "0.30.0" }
+meow-trie = { path = "crates/meow-trie", version = "0.30.0" }
 # Vendored anytls fork (lib name `anytls_rs`); optional, pulled in only by
 # meow-proxy's `anytls` feature.
-meow-anytls = { path = "crates/meow-anytls", version = "0.26.1" }
-meow-dns = { path = "crates/meow-dns", version = "0.26.1", default-features = false }
-meow-rules = { path = "crates/meow-rules", version = "0.26.1" }
+meow-anytls = { path = "crates/meow-anytls", version = "0.30.0" }
+# Vendored boringtun 0.7.1 noise module (ring replaced by RustCrypto);
+# optional, pulled in only by meow-proxy's `wireguard` feature (#899).
+meow-wireguard = { path = "crates/meow-wireguard", version = "0.30.0" }
+# Shared smoltcp/tokio plumbing for the WG outbound pump and the WG
+# inbound listener; optional, pulled in only by `wireguard`-family
+# features.
+meow-wgstack = { path = "crates/meow-wgstack", version = "0.30.0" }
+meow-dns = { path = "crates/meow-dns", version = "0.30.0", default-features = false }
+meow-rules = { path = "crates/meow-rules", version = "0.30.0" }
 # default-features = false so each consumer names the layers it needs
 # (meow-dns wants only `tls`; meow-listener only `simple-obfs`).
-meow-transport = { path = "crates/meow-transport", version = "0.26.1", default-features = false }
-meow-proxy = { path = "crates/meow-proxy", version = "0.26.1", default-features = false }
-meow-tunnel = { path = "crates/meow-tunnel", version = "0.26.1" }
-meow-listener = { path = "crates/meow-listener", version = "0.26.1", default-features = false }
-meow-api = { path = "crates/meow-api", version = "0.26.1" }
-meow-config = { path = "crates/meow-config", version = "0.26.1", default-features = false }
-
+meow-transport = { path = "crates/meow-transport", version = "0.30.0", default-features = false }
+meow-proxy = { path = "crates/meow-proxy", version = "0.30.0", default-features = false }
+meow-tunnel = { path = "crates/meow-tunnel", version = "0.30.0" }
+meow-listener = { path = "crates/meow-listener", version = "0.30.0", default-features = false }
+# default-features = false so `api-tls` is opt-in through each consumer's
+# feature graph — meow-app `minimal` must not inherit the endpoint's
+# BoringSSL/h2 code (issue #974). meow-api still defaults it on for its
+# own builds and test targets.
+meow-api = { path = "crates/meow-api", version = "0.30.0", default-features = false }
+meow-config = { path = "crates/meow-config", version = "0.30.0", default-features = false }
 # Brutal congestion control (hysteria2 `up`) is not in upstream quiche
-# (cloudflare/quiche#2549). Fork branch `hotarubi` = 0.30.0 + Brutal + Connection::set_brutal_bandwidth.
+# (cloudflare/quiche#2549). Fork branch `hotarubi` = 0.30.x + Brutal + Connection::set_brutal_bandwidth.
 [patch.crates-io]
-quiche = { git = "https://github.com/lyxamour/quiche", rev = "59c522e0af83c93f0ac64eb5e5ed68d0969df509" }
+quiche = { git = "https://github.com/lyxamour/quiche", rev = "248eb688a802b7938a6fe626780c5fb320a9645e" }

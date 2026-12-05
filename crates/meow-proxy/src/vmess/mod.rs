@@ -156,11 +156,20 @@ async fn dial_vmess(
     security: Security,
     internal: bool,
 ) -> Result<Box<dyn ProxyConn>> {
+    // A user dial straight to the server shares a multiplexed (gRPC/xhttp)
+    // connection; probes and `dialer-proxy` chains keep their own.
+    let shared = !internal && !dialer.is_proxy();
+    if shared {
+        if let Some(stream) = transport.reuse().await {
+            let stream = write_header(stream, &sealed).await?;
+            return Ok(relay(stream, &sealed, security));
+        }
+    }
     let stream = dialer
         .dial(server, port, internal)
         .await
         .map_err(MeowError::Io)?;
-    vmess_over(transport, stream, sealed, security).await
+    vmess_over(transport, stream, sealed, security, shared).await
 }
 
 /// Apply the transport chain and run the VMess request exchange on
@@ -172,9 +181,18 @@ async fn vmess_over(
     stream: Box<dyn meow_transport::Stream>,
     sealed: header::SealedHeader,
     security: Security,
+    shared: bool,
 ) -> Result<Box<dyn ProxyConn>> {
-    let stream = send_request(transport, stream, &sealed).await?;
+    let stream = send_request(transport, stream, &sealed, shared).await?;
+    Ok(relay(stream, &sealed, security))
+}
 
+/// The encrypted duplex over a stream the request header went out on.
+fn relay(
+    stream: Box<dyn meow_transport::Stream>,
+    sealed: &header::SealedHeader,
+    security: Security,
+) -> Box<dyn ProxyConn> {
     // The relay builds each half's body cipher internally — one AEAD key
     // schedule per direction, and a swapped pairing is unrepresentable
     // (issue #533).
@@ -185,23 +203,36 @@ async fn vmess_over(
         sealed.req_iv,
         sealed.resp_v,
     );
-    Ok(Box::new(crate::stream_conn::StreamConn(Box::new(duplex))))
+    Box::new(crate::stream_conn::StreamConn(Box::new(duplex)))
 }
 
 /// Apply the transport chain and write the sealed VMess request header.
+/// `shared` offers a multiplexed connection the chain opens for reuse.
 async fn send_request(
     transport: &TransportChain,
     stream: Box<dyn meow_transport::Stream>,
     sealed: &header::SealedHeader,
+    shared: bool,
 ) -> Result<Box<dyn meow_transport::Stream>> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut stream = transport.connect(stream).await.map_err(|e| match e {
+    let connected = if shared {
+        transport.connect_shared(stream).await
+    } else {
+        transport.connect(stream).await
+    };
+    let stream = connected.map_err(|e| match e {
         // Io/RelayHop chains carry errno + capability classification that
         // dead-marking reads — do not stringify them away (issue #668).
         e @ (MeowError::Io(_) | MeowError::RelayHopFailed { .. }) => e,
         e => MeowError::Proxy(format!("vmess transport: {e}")),
     })?;
+    write_header(stream, sealed).await
+}
+
+async fn write_header(
+    mut stream: Box<dyn meow_transport::Stream>,
+    sealed: &header::SealedHeader,
+) -> Result<Box<dyn meow_transport::Stream>> {
+    use tokio::io::AsyncWriteExt;
 
     stream
         .write_all(&sealed.bytes)
@@ -269,7 +300,14 @@ impl ProxyAdapter for VmessAdapter {
         }
         let sealed = header::seal_request_header(&self.cmd_key, self.security, metadata, false)
             .map_err(MeowError::Proxy)?;
-        vmess_over(&self.transport, Box::new(stream), sealed, self.security).await
+        vmess_over(
+            &self.transport,
+            Box::new(stream),
+            sealed,
+            self.security,
+            false,
+        )
+        .await
     }
 
     #[cfg_attr(not(feature = "mux"), allow(unused_variables))]
@@ -298,18 +336,34 @@ impl ProxyAdapter for VmessAdapter {
         );
         let sealed = header::seal_request_header(&self.cmd_key, self.security, metadata, true)
             .map_err(MeowError::Proxy)?;
-        let stream = self
-            .dialer
-            .dial(&self.server, self.port, metadata.is_internal())
-            .await
-            .map_err(MeowError::Io)?;
-        let stream = send_request(&self.transport, stream, &sealed).await?;
         let remote = std::net::SocketAddr::new(
             metadata
                 .dst_ip
                 .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
             metadata.dst_port,
         );
+        // A user dial straight to the server shares a multiplexed
+        // (gRPC/xhttp) connection like `dial_vmess` — a UDP-over-TCP tunnel
+        // is a plain bidirectional stream, so it multiplexes identically
+        // (VLESS's `dial_udp` shares through `dial_stream` the same way).
+        let shared = !metadata.is_internal() && !self.dialer.is_proxy();
+        if shared {
+            if let Some(stream) = self.transport.reuse().await {
+                let stream = write_header(stream, &sealed).await?;
+                return Ok(Box::new(packet::VmessPacketConn::new(
+                    stream,
+                    &sealed,
+                    self.security,
+                    remote,
+                )));
+            }
+        }
+        let stream = self
+            .dialer
+            .dial(&self.server, self.port, metadata.is_internal())
+            .await
+            .map_err(MeowError::Io)?;
+        let stream = send_request(&self.transport, stream, &sealed, shared).await?;
         Ok(Box::new(packet::VmessPacketConn::new(
             stream,
             &sealed,
@@ -318,17 +372,23 @@ impl ProxyAdapter for VmessAdapter {
         )))
     }
 
-    /// Issue #695: close every pooled mux session so the next dial opens a
-    /// fresh physical connection (see `MuxClient::reset`).
-    #[cfg(feature = "mux")]
+    /// Issue #695: close every pooled mux session and forget the shared
+    /// gRPC/xhttp connection, so the next dial opens a fresh physical one
+    /// (see `MuxClient::reset`, `TransportChain::reset`).
     fn reset_sessions(&self) {
+        #[cfg(feature = "mux")]
         if let Some(mux) = &self.mux {
             mux.reset();
         }
+        self.transport.reset();
     }
 
     fn health(&self) -> &ProxyHealth {
         &self.health
+    }
+
+    fn client_fingerprint(&self) -> Option<&str> {
+        self.transport.tls_fingerprint()
     }
 }
 
@@ -763,6 +823,94 @@ mod tests {
             .await
             .expect("server timed out")
             .expect("server task panicked");
+    }
+
+    /// close() on a native UDP conn sends a zero-length chunk-stream terminator
+    /// record.  The peer reads it as `Ok(None)` — a clean close — rather than
+    /// hanging on its idle timeout.
+    #[tokio::test]
+    async fn close_sends_chunk_stream_terminator() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for security in [
+            Security::Aes128Gcm,
+            Security::ChaCha20Poly1305,
+            Security::None,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let adapter = test_adapter(port, security, true);
+            let cmd_key = adapter.cmd_key;
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+
+                // Read and parse the request header.
+                let mut prefix = [0u8; 42];
+                sock.read_exact(&mut prefix).await.unwrap();
+                let frame_len = header::tests::request_header_frame_len(&cmd_key, &prefix).unwrap();
+                let mut frame = prefix.to_vec();
+                frame.resize(frame_len, 0);
+                sock.read_exact(&mut frame[42..]).await.unwrap();
+                let pt = header::tests::server_open_request_header(&cmd_key, &frame).unwrap();
+
+                let req_iv: [u8; 16] = pt[1..17].try_into().unwrap();
+                let req_key: [u8; 16] = pt[17..33].try_into().unwrap();
+
+                // Send the response header so the client can start reading.
+                sock.write_all(&header::tests::seal_response_header(
+                    &req_key, &req_iv, pt[33],
+                ))
+                .await
+                .unwrap();
+
+                // Send one data record so the client can read the response
+                // header (it is consumed lazily on the first read_packet).
+                let mut cipher = body::BodyCipher::server_mirror(security, &req_key, &req_iv);
+                cipher.write_record(&mut sock, b"ping").await.unwrap();
+
+                // Now read what the client sends — it should be a single
+                // zero-length terminator record (the close() call), not a
+                // data record.  read_record returns Ok(None) on a terminator.
+                let result = cipher.read_record(&mut sock).await.unwrap();
+                assert_eq!(
+                    result, None,
+                    "{security:?}: expected zero-length terminator, got Some(_)"
+                );
+            });
+
+            let metadata = Metadata {
+                network: meow_common::Network::Udp,
+                dst_ip: Some("1.2.3.4".parse().unwrap()),
+                dst_port: 5353,
+                ..Default::default()
+            };
+            let conn = adapter.dial_udp(&metadata).await.expect("dial_udp");
+            let peer: std::net::SocketAddr = "1.2.3.4:5353".parse().unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+            // Consume the one data record so the response header is resolved.
+            let mut buf = [0u8; 64];
+            tokio::time::timeout_at(deadline, conn.read_packet(&mut buf))
+                .await
+                .expect("read timed out")
+                .expect("read_packet failed");
+
+            // Drop the conn (calls close()) and wait for the terminator task
+            // to flush.  Give it up to the test deadline.
+            conn.close().expect("close returned error");
+            drop(conn);
+
+            // Yield to let the spawned task run and flush before the server
+            // tries to read_record.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = peer; // used above
+
+            tokio::time::timeout_at(deadline, server)
+                .await
+                .expect("server timed out")
+                .expect("server task panicked");
+        }
     }
 
     /// A UDP-capable mux session advertises UDP even with `udp` unset;

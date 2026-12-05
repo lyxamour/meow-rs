@@ -42,8 +42,8 @@
 //! available. Unit tests here use a round-trip via `write_geosite()` to
 //! confirm the parser reverses its own encoder.
 
-use std::io::{Cursor, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::{BufReader, Cursor, Read};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const MRS_MAGIC: [u8; 4] = *b"MRS!";
 pub const MRS_VERSION: u8 = 1;
@@ -56,8 +56,11 @@ pub const TYPE_CLASSICAL: u8 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MrsError {
-    #[error("mrs: wrong format (not an mrs file — first 4 bytes are not 'MRS!')")]
-    WrongFormat,
+    /// The first bytes are not the magic the site was parsing for — named
+    /// because the geosite frame (`MRS!`) and the upstream rule-provider
+    /// frame (`MRS\x01`) differ and "wrong format" alone misleads.
+    #[error("mrs: wrong format (not an mrs file — first 4 bytes are not {0})")]
+    WrongFormat(&'static str),
     #[error("mrs: unsupported version {0} (expected 1)")]
     UnsupportedVersion(u8),
     #[error("mrs: unsupported type {0}")]
@@ -75,6 +78,10 @@ pub enum MrsError {
     },
     #[error("mrs: zstd decompression failed: {0}")]
     Zstd(#[from] std::io::Error),
+    /// Legacy frames are a format boundary, not corruption — the error
+    /// must name the version and the regeneration step to be actionable.
+    #[error("mrs: unsupported legacy zstd frame (v0.{0}, pre-1.0 format); regenerate the file with a current zstd version")]
+    LegacyZstd(u8),
     #[error("mrs: invalid UTF-8 in {0}: {1}")]
     Utf8(&'static str, std::string::FromUtf8Error),
     #[error("mrs: invalid domain-set version {0}")]
@@ -98,10 +105,10 @@ pub struct MrsHeader {
 /// call `decompress_payload()` on the returned slice.
 pub fn parse_header(data: &[u8]) -> Result<(MrsHeader, &[u8]), MrsError> {
     if data.len() < 4 {
-        return Err(MrsError::WrongFormat);
+        return Err(MrsError::WrongFormat("'MRS!'"));
     }
     if data[..4] != MRS_MAGIC {
-        return Err(MrsError::WrongFormat);
+        return Err(MrsError::WrongFormat("'MRS!'"));
     }
     // magic(4) + version(1) + type(1) + count(4) = 10 bytes
     if data.len() < 10 {
@@ -135,13 +142,48 @@ pub fn parse_header(data: &[u8]) -> Result<(MrsHeader, &[u8]), MrsError> {
 /// (issue #513).
 const MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Sniff the first bytes of a buffer for a zstd "legacy" frame magic
+/// (v0.1–v0.7, the 2016-era pre-1.0 formats), returning the version on a
+/// hit. Only the leading frame is inspected — a legacy frame later in a
+/// concatenated/skippable-prefixed stream still surfaces the decoder's
+/// generic error. Magics per the vendored zstd `lib/legacy/zstd_v0*.h`,
+/// where `ZSTD_isLegacy` reads the first word little-endian: v0.1 wrote
+/// the word big-endian (wire bytes `FD 2F B5 1E`); v0.2–v0.7 are
+/// `0xFD2FB5NN` little-endian (wire bytes `NN B5 2F FD`, `NN` =
+/// `0x20 + version`).
+pub fn legacy_zstd_version(bytes: &[u8]) -> Option<u8> {
+    let magic: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+    if magic == [0xFD, 0x2F, 0xB5, 0x1E] {
+        return Some(1);
+    }
+    if magic[1..] == ZSTD_MAGIC[1..] && (0x22..=0x27).contains(&magic[0]) {
+        return Some(magic[0] - 0x20);
+    }
+    None
+}
+
+/// Build a streaming decoder over a compressed payload.
+///
+/// Every `.mrs`/geosite zstd stream funnels here so a legacy *first*
+/// frame reports [`MrsError::LegacyZstd`] by name instead of surfacing
+/// from the `ZSTD_LEGACY_SUPPORT=0` decoder as a bare "unknown frame
+/// descriptor" that points at nothing.
+pub fn zstd_decoder(
+    compressed: &[u8],
+) -> Result<zstd::stream::Decoder<'static, BufReader<Cursor<&[u8]>>>, MrsError> {
+    if let Some(version) = legacy_zstd_version(compressed) {
+        return Err(MrsError::LegacyZstd(version));
+    }
+    Ok(zstd::stream::Decoder::new(Cursor::new(compressed))?)
+}
+
 /// Decompress the zstd-compressed payload that follows an mrs header.
 pub fn decompress_payload(compressed: &[u8]) -> Result<Vec<u8>, MrsError> {
     decompress_payload_bounded(compressed, MAX_DECOMPRESSED_BYTES)
 }
 
 fn decompress_payload_bounded(compressed: &[u8], max: u64) -> Result<Vec<u8>, MrsError> {
-    let mut decoder = zstd::stream::Decoder::new(Cursor::new(compressed))?;
+    let mut decoder = zstd_decoder(compressed)?;
     let mut out = Vec::new();
     // Read one byte past the bound so an over-limit payload is an error rather
     // than silently truncated input.
@@ -382,12 +424,17 @@ pub struct UpstreamRuleSetPayload {
 
 /// Materialise every entry of an upstream `.mrs` payload as text. Kept for
 /// tests and tooling; the rule-set loader streams through
-/// [`UpstreamRuleSetReader`] instead so no per-entry `String` list is built.
+/// [`UpstreamRuleSetReader`] instead so no per-entry `String` list is
+/// built. The skipped-non-UTF-8 count that
+/// [`UpstreamRuleSetReader::for_each_domain`] reports is discarded — a
+/// caller that wants it should stream through the reader directly.
 pub fn parse_upstream_ruleset_mrs(bytes: &[u8]) -> Result<UpstreamRuleSetPayload, MrsError> {
     let reader = UpstreamRuleSetReader::open(bytes)?;
     let mut entries = Vec::new();
     match reader.behavior() {
-        TYPE_DOMAIN => reader.for_each_domain(|d| entries.push(d.to_string()))?,
+        TYPE_DOMAIN => {
+            reader.for_each_domain(|d| entries.push(d.to_string()))?;
+        }
         TYPE_IPCIDR => reader.for_each_net(|net| entries.push(net.to_string()))?,
         other => return Err(MrsError::InvalidBehavior(other)),
     }
@@ -413,7 +460,7 @@ impl UpstreamRuleSetReader {
         let mut r = ByteReader::new(&decompressed);
         let magic = r.read_array::<4>("upstream_magic")?;
         if magic != UPSTREAM_MRS_MAGIC {
-            return Err(MrsError::WrongFormat);
+            return Err(MrsError::WrongFormat("'MRS\\x01'"));
         }
 
         let behavior = r.read_u8("behavior")?;
@@ -456,8 +503,11 @@ impl UpstreamRuleSetReader {
     }
 
     /// Walk every domain of a `domain` body. Each domain is handed over as
-    /// a borrowed `&str` from one reused buffer.
-    pub fn for_each_domain(&self, mut on_domain: impl FnMut(&str)) -> Result<(), MrsError> {
+    /// a borrowed `&str` from one reused buffer. Returns the number of
+    /// stored keys skipped for not being valid UTF-8 — a corrupt set can
+    /// carry bytes no domain could be, and a silent drop would make the
+    /// walk yield fewer entries than the file declares.
+    pub fn for_each_domain(&self, mut on_domain: impl FnMut(&str)) -> Result<usize, MrsError> {
         if self.behavior != TYPE_DOMAIN {
             return Err(MrsError::InvalidBehavior(self.behavior));
         }
@@ -483,8 +533,8 @@ impl UpstreamRuleSetReader {
         for _ in 0..len {
             let from = r.read_array::<16>("ipcidr_from")?;
             let to = r.read_array::<16>("ipcidr_to")?;
-            let from = IpAddr::from(Ipv6Addr::from(from));
-            let to = IpAddr::from(Ipv6Addr::from(to));
+            let from = Ipv6Addr::from(from);
+            let to = Ipv6Addr::from(to);
             push_range_prefixes(from, to, &mut |net| {
                 emitted += 1;
                 on_net(net);
@@ -501,7 +551,12 @@ impl UpstreamRuleSetReader {
 
 /// Decode a succinct domain set, calling `on_domain` once per domain
 /// (forward byte order, reused buffer).
-fn walk_upstream_domain_set(data: &[u8], on_domain: &mut dyn FnMut(&str)) -> Result<(), MrsError> {
+/// Returns the number of keys skipped for not being valid UTF-8 (see
+/// [`UpstreamRuleSetReader::for_each_domain`]).
+fn walk_upstream_domain_set(
+    data: &[u8],
+    on_domain: &mut dyn FnMut(&str),
+) -> Result<usize, MrsError> {
     let mut r = ByteReader::new(data);
     let version = r.read_u8("domain_set_version")?;
     if version != 1 {
@@ -519,9 +574,8 @@ fn walk_upstream_domain_set(data: &[u8], on_domain: &mut dyn FnMut(&str)) -> Res
 
     // A well-formed trie has exactly one terminator bit per node and every
     // non-root node owns one incoming label edge, so #ones <= labels + 1.
-    // Enforce the correlation *before* DomainSetIndex materializes one `usize`
-    // per set bit — a mostly-ones bitmap would otherwise amplify the input
-    // ~64x into memory (issue #513).
+    // A bitmap that breaks the correlation is a malformed trie: reject it
+    // before the walk (issue #513).
     let node_count: usize = label_bitmap
         .iter()
         .map(|word| word.count_ones() as usize)
@@ -540,14 +594,42 @@ fn walk_upstream_domain_set(data: &[u8], on_domain: &mut dyn FnMut(&str)) -> Res
         labels,
     };
     let mut current = Vec::new();
-    let mut forward = Vec::new();
+    let mut forward = String::new();
+    let mut skipped = 0usize;
     traversal.traverse(0, 0, &mut current, &mut |reversed: &[u8]| {
         forward.clear();
-        forward.extend(reversed.iter().rev());
-        if let Ok(domain) = std::str::from_utf8(&forward) {
-            on_domain(domain);
+        // Internal keys are reversed domain bytes; a trailing '+' byte is
+        // the suffix-wildcard marker (upstream DomainSetBuilder stores `.x`
+        // and the wildcard half of `+.x` identically as `moc.x.+`). Strip
+        // one trailing '+' before reversing — mirroring upstream
+        // `DomainSet.Foreach`'s `strings.TrimSuffix(key, complexWildcard)`
+        // followed by `utils.Reverse` — so `moc.x.+` decodes to `.x`, not
+        // `+.x`. A genuine upstream `+.x` entry exists as two keys (`moc.x`
+        // and `moc.x.+`) and therefore still decodes to `x` + `.x` with
+        // equal coverage. The '+' strip stays at the BYTE level: '+' is
+        // 0x2B, which can never occur inside a UTF-8 multi-byte sequence
+        // (lead bytes are >= 0xC0, continuation bytes 0x80..=0xBF).
+        let stored = match reversed.split_last() {
+            Some((b'+', rest)) => rest,
+            _ => reversed,
+        };
+        // `utils.Reverse` itself is RUNE-wise — `domain_set.go` documents
+        // that the set is "built with rune-wise reversal, which only
+        // matches byte-wise reversal for ASCII". Decode symmetrically:
+        // validate UTF-8 on the stored key, then reverse `char`s.
+        // Byte-reversing a multi-byte UTF-8 label produces invalid UTF-8,
+        // which is exactly why non-ASCII (IDN) entries were silently
+        // dropped here by `.ok()`. A key that still fails validation is
+        // corrupt, not non-ASCII — count it so callers can surface the
+        // shortfall instead of dropping it silently.
+        if let Ok(key) = std::str::from_utf8(stored) {
+            forward.extend(key.chars().rev());
+            on_domain(&forward);
+        } else {
+            skipped += 1;
         }
-    })
+    })?;
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -652,7 +734,10 @@ impl DomainSetTraversal<'_> {
                 self.labels
                     .get(label_idx)
                     .copied()
-                    .zip(self.label_index.select_one(next_node_id.saturating_sub(1)))
+                    .zip(
+                        self.label_index
+                            .select_one(self.label_bitmap, next_node_id.saturating_sub(1)),
+                    )
                     .map(|(label, prev_terminator)| (label, next_node_id, prev_terminator + 1))
             };
             let Some((label, next_node_id, next_bm_idx)) = child else {
@@ -687,31 +772,23 @@ impl DomainSetTraversal<'_> {
     }
 }
 
+/// Rank over the label bitmap: ones before each word. `select` binary-
+/// searches it instead of keeping one `usize` per set bit — on a large
+/// upstream set (~1M nodes) that table alone was the load's peak.
 struct DomainSetIndex {
     rank_ones_by_word: Vec<usize>,
-    select_ones: Vec<usize>,
 }
 
 impl DomainSetIndex {
     fn new(bits: &[u64]) -> Self {
         let mut rank_ones_by_word = Vec::with_capacity(bits.len() + 1);
-        let mut select_ones = Vec::new();
         let mut seen_ones = 0usize;
-        for (word_idx, word) in bits.iter().copied().enumerate() {
+        for word in bits {
             rank_ones_by_word.push(seen_ones);
-            let mut remaining = word;
-            while remaining != 0 {
-                let bit = remaining.trailing_zeros() as usize;
-                select_ones.push(word_idx * 64 + bit);
-                remaining &= remaining - 1;
-            }
             seen_ones += word.count_ones() as usize;
         }
         rank_ones_by_word.push(seen_ones);
-        Self {
-            rank_ones_by_word,
-            select_ones,
-        }
+        Self { rank_ones_by_word }
     }
 
     fn count_zeros(&self, bits: &[u64], upto: usize) -> usize {
@@ -729,8 +806,19 @@ impl DomainSetIndex {
         upto - ones
     }
 
-    fn select_one(&self, nth: usize) -> Option<usize> {
-        self.select_ones.get(nth).copied()
+    /// Bit index of the `nth` (0-based) set bit.
+    fn select_one(&self, bits: &[u64], nth: usize) -> Option<usize> {
+        debug_assert_eq!(bits.len() + 1, self.rank_ones_by_word.len());
+        // Last word whose preceding-ones count is <= nth.
+        let word = self
+            .rank_ones_by_word
+            .partition_point(|&ones| ones <= nth)
+            .checked_sub(1)?;
+        let mut remaining = *bits.get(word)?;
+        for _ in 0..nth - self.rank_ones_by_word[word] {
+            remaining &= remaining.wrapping_sub(1);
+        }
+        (remaining != 0).then(|| word * 64 + remaining.trailing_zeros() as usize)
     }
 }
 
@@ -739,19 +827,16 @@ fn get_bit(bits: &[u64], idx: usize) -> bool {
         .is_some_and(|word| (word & (1u64 << (idx % 64))) != 0)
 }
 
-fn push_range_prefixes(from: IpAddr, to: IpAddr, out: &mut dyn FnMut(ipnet::IpNet)) {
-    match (from, to) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => push_v4_range(a, b, out),
-        (IpAddr::V6(a), IpAddr::V6(b))
-            if a.to_ipv4_mapped().is_some() && b.to_ipv4_mapped().is_some() =>
-        {
-            push_v4_range(
-                a.to_ipv4_mapped().unwrap(),
-                b.to_ipv4_mapped().unwrap(),
-                out,
-            );
-        }
-        (IpAddr::V6(a), IpAddr::V6(b)) => push_v6_range(a, b, out),
+/// `from`/`to` arrive as the 16-byte wire form, i.e. always `Ipv6Addr` —
+/// v4 ranges travel v4-mapped (upstream `ReadIpCidrSet` stores the same
+/// shape). A mapped pair un-maps into a v4 walk; a genuinely v6 pair
+/// walks v6. A mixed pair — or `from > to`, which the range walkers
+/// silently no-op — describes no real CIDR and drops the record, as
+/// upstream's invalid `netipx.IPRange` likewise emits no prefixes.
+fn push_range_prefixes(from: Ipv6Addr, to: Ipv6Addr, out: &mut dyn FnMut(ipnet::IpNet)) {
+    match (from.to_ipv4_mapped(), to.to_ipv4_mapped()) {
+        (Some(a), Some(b)) => push_v4_range(a, b, out),
+        (None, None) => push_v6_range(from, to, out),
         _ => {}
     }
 }
@@ -799,7 +884,7 @@ fn push_v6_range(from: Ipv6Addr, to: Ipv6Addr, out: &mut dyn FnMut(ipnet::IpNet)
             out(ipnet::IpNet::V6(net));
         }
         let step = 1u128 << block_bits;
-        if end - start + 1 == step {
+        if remaining == step {
             break;
         }
         start = start.saturating_add(step);
@@ -1022,10 +1107,48 @@ mod tests {
     }
 
     fn encode_domain_set(entries: &[&str]) -> Vec<u8> {
-        let mut keys: Vec<Vec<u8>> = entries
+        let byte_entries: Vec<&[u8]> = entries.iter().map(|e| e.as_bytes()).collect();
+        encode_domain_set_bytes(&byte_entries)
+    }
+
+    /// `encode_domain_set` over raw bytes, so fixtures can express internal
+    /// keys that decode to invalid UTF-8 (e.g. a `\xff` label).
+    ///
+    /// Caveats vs a real upstream encoder (DR-A N-3):
+    ///  - Entries are reversed BYTE-wise into internal keys, so a `"+.x"`
+    ///    input yields the single key `moc.x.+` — upstream's encoding of a
+    ///    SUFFIX-ONLY (`.x`) entry, NOT of `+.x`. A genuine upstream `+.x`
+    ///    occupies two keys (`moc.x` + `moc.x.+`); list both `"x"` and
+    ///    `"+.x"` to model it.
+    ///  - Upstream builds keys with a RUNE-wise `utils.Reverse`; for
+    ///    non-ASCII (e.g. IDN) domains use `encode_domain_set_runes` —
+    ///    byte-reversing a multi-byte UTF-8 label does not produce a key a
+    ///    real upstream `DomainSetBuilder` would emit.
+    fn encode_domain_set_bytes(entries: &[&[u8]]) -> Vec<u8> {
+        let keys: Vec<Vec<u8>> = entries
             .iter()
-            .map(|entry| entry.as_bytes().iter().rev().copied().collect())
+            .map(|entry| entry.iter().rev().copied().collect())
             .collect();
+        encode_domain_set_keys(keys)
+    }
+
+    /// `encode_domain_set` variant whose internal keys are RUNE-wise
+    /// reversals of the entry (`entry.chars().rev()` as UTF-8) — exactly
+    /// what upstream `DomainSetBuilder.Insert` produces via `utils.Reverse`.
+    /// Output is identical to `encode_domain_set` for pure-ASCII entries;
+    /// required for non-ASCII domain fixtures. The `"+.x"` → single
+    /// suffix-key caveat documented on `encode_domain_set_bytes` applies
+    /// here too (`"+.x"` rune-reverses to `moc.x.+`).
+    fn encode_domain_set_runes(entries: &[&str]) -> Vec<u8> {
+        let keys: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|entry| entry.chars().rev().collect::<String>().into_bytes())
+            .collect();
+        encode_domain_set_keys(keys)
+    }
+
+    /// Build the set body from already-reversed internal keys.
+    fn encode_domain_set_keys(mut keys: Vec<Vec<u8>>) -> Vec<u8> {
         keys.sort();
 
         let mut leaves = Vec::new();
@@ -1101,7 +1224,7 @@ mod tests {
     fn mrs_wrong_format_rejected() {
         let bytes = b"NOTMRS...";
         match parse_header(bytes) {
-            Err(MrsError::WrongFormat) => {}
+            Err(MrsError::WrongFormat(_)) => {}
             other => panic!("expected WrongFormat, got {other:?}"),
         }
     }
@@ -1155,13 +1278,21 @@ mod tests {
 
     #[test]
     fn upstream_ruleset_mrs_domain_parses() {
-        let body = encode_domain_set(&["example.com", "+.foo.com"]);
-        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 2, &body);
+        // `encode_domain_set` reverses each entry byte-wise, so `"+.foo.com"`
+        // becomes the single internal key `moc.oof.+` — which is upstream's
+        // encoding of a SUFFIX-ONLY (`.foo.com`) entry, not of `+.foo.com`.
+        // A genuine `+.foo.com` occupies two keys (`moc.oof` + `moc.oof.+`),
+        // produced here by also listing the bare `"foo.com"`.
+        let body = encode_domain_set(&["example.com", "foo.com", "+.foo.com"]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 3, &body);
         let parsed = parse_upstream_ruleset_mrs(&bytes).unwrap();
         assert_eq!(parsed.behavior, TYPE_DOMAIN);
-        assert_eq!(parsed.count, 2);
+        assert_eq!(parsed.count, 3);
         assert!(parsed.entries.iter().any(|e| e == "example.com"));
-        assert!(parsed.entries.iter().any(|e| e == "+.foo.com"));
+        // `moc.oof` decodes to the apex; `moc.oof.+` decodes to `.foo.com`.
+        assert!(parsed.entries.iter().any(|e| e == "foo.com"));
+        assert!(parsed.entries.iter().any(|e| e == ".foo.com"));
+        assert!(!parsed.entries.iter().any(|e| e == "+.foo.com"));
     }
 
     #[test]
@@ -1238,6 +1369,59 @@ mod tests {
         );
     }
 
+    /// A legacy (pre-1.0) zstd frame must be diagnosed by name — version
+    /// plus the regeneration step — not as the decoder's bare "unknown
+    /// frame descriptor".
+    #[test]
+    fn legacy_zstd_frames_report_as_legacy() {
+        for (magic, version) in [
+            ([0xFD, 0x2F, 0xB5, 0x1E], 1), // v0.1 wrote the word big-endian
+            ([0x22, 0xB5, 0x2F, 0xFD], 2),
+            ([0x25, 0xB5, 0x2F, 0xFD], 5),
+            ([0x27, 0xB5, 0x2F, 0xFD], 7),
+        ] {
+            let mut frame = Vec::from(magic);
+            frame.extend_from_slice(b"trailing-garbage");
+            let Err(err) = decompress_payload(&frame) else {
+                panic!("legacy v0.{version} magic must not decode");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "mrs: unsupported legacy zstd frame (v0.{version}, pre-1.0 format); \
+                     regenerate the file with a current zstd version"
+                )
+            );
+        }
+    }
+
+    /// The legacy sniff must not misfire on frames a decoder accepts —
+    /// modern magic, skippable frames — nor on the unassigned holes in
+    /// the legacy magic range or on short/unrelated inputs.
+    #[test]
+    fn legacy_zstd_sniff_ignores_other_frames() {
+        let cases: [&[u8]; 7] = [
+            &ZSTD_MAGIC,
+            &[0x50, 0x2A, 0x4D, 0x18], // skippable-frame magic 0x184D2A50
+            &[0x1F, 0xB5, 0x2F, 0xFD], // no legacy version ever used 0x1F–0x21
+            &[0x21, 0xB5, 0x2F, 0xFD],
+            b"MRS!",
+            b"yaml payload",
+            &[0xFD, 0x2F], // short
+        ];
+        for bytes in cases {
+            assert_eq!(legacy_zstd_version(bytes), None, "input {bytes:?}");
+        }
+    }
+
+    /// Modern frames still decode — the sniff is a pre-check, not a
+    /// rejection of the normal path.
+    #[test]
+    fn modern_zstd_frame_still_decodes() {
+        let compressed = zstd::encode_all(Cursor::new(b"payload"), 0).unwrap();
+        assert_eq!(decompress_payload(&compressed).unwrap(), b"payload");
+    }
+
     /// A crafted label graph can chain one traversal frame per few input
     /// bytes. The walk must be iterative (no native recursion), bounded in
     /// depth, and bounded in output — the gadget below produces a leaf per
@@ -1312,8 +1496,37 @@ mod tests {
         assert_eq!(parsed.entries.len(), n);
     }
 
-    /// A mostly-ones bitmap makes `DomainSetIndex` allocate one `usize` per
-    /// set bit — ~64x input amplification. A well-formed trie has one
+    /// `select_one` (rank + in-word scan) agrees with a plain scan.
+    #[test]
+    fn domain_set_select_matches_a_scan() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let bits: Vec<u64> = (0..40)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match i % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => x,
+                }
+            })
+            .collect();
+        let ones: Vec<usize> = (0..bits.len() * 64)
+            .filter(|&i| bits[i / 64] >> (i % 64) & 1 == 1)
+            .collect();
+        let index = DomainSetIndex::new(&bits);
+        for (nth, &want) in ones.iter().enumerate() {
+            assert_eq!(index.select_one(&bits, nth), Some(want), "nth {nth}");
+        }
+        assert_eq!(index.select_one(&bits, ones.len()), None);
+        assert_eq!(index.select_one(&bits, usize::MAX), None);
+        let empty = DomainSetIndex::new(&[]);
+        assert_eq!(empty.select_one(&[], 0), None);
+    }
+
+    /// A mostly-ones bitmap once made `DomainSetIndex` allocate one `usize`
+    /// per set bit — ~64x input amplification; the bound still stands. A well-formed trie has one
     /// terminator per node and one incoming label edge per non-root node, so
     /// #ones <= labels + 1 is rejected before the index is built.
     #[test]
@@ -1367,5 +1580,181 @@ mod tests {
                 .is_err(),
             "byte cap must error"
         );
+    }
+
+    // End-to-end: an internal `moc.x.+` key decodes to `.x.com`, which a
+    // `DomainRuleSet` must treat as suffix-only — subdomains at any depth hit,
+    // the apex itself must NOT (upstream parity; the pre-fix `+.x` decode
+    // over-matched the apex).
+    #[test]
+    fn upstream_domain_set_dot_entry_matches_subdomains_not_apex() {
+        use crate::rule_set::{DomainRuleSet, RuleSet};
+
+        // `encode_domain_set` byte-reverses `"+.x.com"` into the internal key
+        // `moc.x.+` — upstream's encoding of a suffix-only `.x.com` entry.
+        let body = encode_domain_set(&["+.x.com"]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 1, &body);
+        let parsed = parse_upstream_ruleset_mrs(&bytes).unwrap();
+        assert_eq!(parsed.entries, vec![".x.com".to_string()]);
+
+        let set = DomainRuleSet::from_entries(&parsed.entries);
+        assert_eq!(set.len(), 1);
+        assert!(
+            set.matches_domain("a.x.com"),
+            "one-label subdomain must match .x.com"
+        );
+        assert!(
+            set.matches_domain("a.b.x.com"),
+            "deep subdomain must match .x.com"
+        );
+        assert!(
+            !set.matches_domain("x.com"),
+            "apex must NOT match .x.com (suffix-only decode)"
+        );
+    }
+
+    // Decode-boundary matrix for `parse_upstream_domain_set`'s trailing-`+`
+    // strip. Fixture entries are byte-reversed to form internal keys, so
+    // `"+.x.com"` stores `moc.x.+`, `"+"` stores `+`, etc.
+    #[test]
+    fn upstream_domain_set_plus_marker_decode_boundaries() {
+        struct Case {
+            name: &'static str,
+            entries: &'static [&'static [u8]],
+            expect_entries: &'static [&'static str],
+        }
+
+        let cases = [
+            // Trailing `+` marker: stripped once → `.x.com` (also covered
+            // end-to-end above).
+            Case {
+                name: "trailing_plus_decodes_dot",
+                entries: &[b"+.x.com"],
+                expect_entries: &[".x.com"],
+            },
+            // A bare `+` key loses its only byte → decodes to the empty
+            // string. `from_entries` skips it harmlessly — asserted in
+            // `upstream_domain_set_empty_entry_is_skipped` below.
+            Case {
+                name: "bare_plus_key_decodes_empty",
+                entries: &[b"+"],
+                expect_entries: &[""],
+            },
+            // `++` strips one layer only — mirroring upstream's single
+            // `strings.TrimSuffix` — so the key revives as `+.x.com`.
+            Case {
+                name: "double_plus_strips_once",
+                entries: &[b"++.x.com"],
+                expect_entries: &["+.x.com"],
+            },
+            // A `+` inside the key is not a suffix marker: no strip, the
+            // key round-trips verbatim (the `+` stays inside the label).
+            Case {
+                name: "mid_plus_not_stripped",
+                entries: &[b"x+.com"],
+                expect_entries: &["x+.com"],
+            },
+            // Non-UTF-8 key: `String::from_utf8(...).ok()` drops it; the
+            // sibling valid key still decodes.
+            Case {
+                name: "non_utf8_key_dropped",
+                entries: &[b"\xff.com", b"ok.com"],
+                expect_entries: &["ok.com"],
+            },
+        ];
+
+        for case in cases {
+            let body = encode_domain_set_bytes(case.entries);
+            let bytes = encode_upstream_mrs(TYPE_DOMAIN, case.entries.len(), &body);
+            let parsed = parse_upstream_ruleset_mrs(&bytes)
+                .unwrap_or_else(|e| panic!("case {} failed to parse: {e}", case.name));
+            let expected: Vec<String> = case
+                .expect_entries
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            assert_eq!(parsed.entries, expected, "case {}", case.name);
+        }
+    }
+
+    // `for_each_domain` counts the non-UTF-8 keys it skips so callers can
+    // surface the shortfall (convert warns; the rule-set loader warns too).
+    #[test]
+    fn upstream_domain_set_non_utf8_keys_are_counted_not_dropped_silently() {
+        let body = encode_domain_set_bytes(&[b"\xff.com", b"ok.com", b"\xfe\xad.org"]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 3, &body);
+        let reader = UpstreamRuleSetReader::open(&bytes).unwrap();
+        let mut seen = Vec::new();
+        let skipped = reader
+            .for_each_domain(|d| seen.push(d.to_string()))
+            .unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(seen, vec!["ok.com".to_string()]);
+
+        let mut seen = Vec::new();
+        let skipped = reader
+            .for_each_domain(|d| seen.push(d.to_string()))
+            .unwrap();
+        assert_eq!(skipped, 2, "repeat walk counts the same skips");
+        assert_eq!(seen, vec!["ok.com".to_string()]);
+    }
+
+    // A bare `+` key strips to the empty string; `DomainRuleSet::from_entries`
+    // skips empty entries harmlessly — no panic, no phantom match.
+    #[test]
+    fn upstream_domain_set_empty_entry_is_skipped() {
+        use crate::rule_set::{DomainRuleSet, RuleSet};
+
+        let body = encode_domain_set(&["+"]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 1, &body);
+        let parsed = parse_upstream_ruleset_mrs(&bytes).unwrap();
+        // Record the current decode contract: the key survives as `""`.
+        assert_eq!(parsed.entries, vec!["".to_string()]);
+
+        let set = DomainRuleSet::from_entries(&parsed.entries);
+        assert!(
+            set.is_empty(),
+            "empty entry must be skipped, not counted (len={})",
+            set.len()
+        );
+        assert!(
+            !set.matches_domain("x.com"),
+            "empty rule-set must match nothing"
+        );
+    }
+
+    // Internal keys are rune-wise reversals (upstream `utils.Reverse`), so a
+    // non-ASCII domain is stored as valid UTF-8 — e.g. `bücher.de` becomes
+    // `ed.rehcüb`. The byte-wise encoder cannot emit such keys; use
+    // `encode_domain_set_runes`. Decoding used to byte-reverse the key, which
+    // mangles multi-byte sequences into invalid UTF-8 and silently dropped
+    // the entry via `.ok()` — this fixture locks in the rune-wise fix.
+    //
+    // `["bücher.de", "+.bücher.de"]` rune-reverses to internal keys
+    // `ed.rehcüb` + `ed.rehcüb.+` — upstream's real two-key encoding of a
+    // `+.bücher.de` entry (apex key + suffix-only key).
+    #[test]
+    fn upstream_domain_set_non_ascii_decodes_rune_wise() {
+        use crate::rule_set::{DomainRuleSet, RuleSet};
+
+        let body = encode_domain_set_runes(&["bücher.de", "+.bücher.de"]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 2, &body);
+        let parsed = parse_upstream_ruleset_mrs(&bytes).unwrap();
+        assert_eq!(
+            parsed.entries,
+            vec!["bücher.de".to_string(), ".bücher.de".to_string()],
+            "keys decode to the apex entry plus the suffix-only entry"
+        );
+
+        // End-to-end: the pair is upstream's `+.bücher.de` — apex AND subs.
+        let set = DomainRuleSet::from_entries(&parsed.entries);
+        assert!(set.matches_domain("bücher.de"), "apex must match");
+        assert!(set.matches_domain("a.bücher.de"), "subdomain must match");
+        assert!(
+            set.matches_domain("a.b.bücher.de"),
+            "deep subdomain must match via the `.` entry"
+        );
+        // The decoded entry stays Unicode — its punycode form does NOT match.
+        assert!(!set.matches_domain("xn--bcher-kva.de"));
     }
 }

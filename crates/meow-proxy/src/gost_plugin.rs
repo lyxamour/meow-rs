@@ -156,7 +156,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             "path" => {
                 if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
                     return Err(MeowError::Config(format!(
-                        "{PLUGIN}: 'path' contains an invalid character: {value:?}"
+                        "{PLUGIN}: 'path' contains an invalid character"
                     )));
                 }
                 cfg.path = if value.is_empty() {
@@ -237,13 +237,9 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             "{PLUGIN}: missing required 'mode=websocket' opt"
         )));
     }
-
-    if cfg.mux && !cfg!(feature = "mux") {
-        return Err(MeowError::Config(format!(
-            "{PLUGIN}: mux=true (the upstream default) needs the `mux` \
-             cargo feature for smux — rebuild with it or set `mux: false`"
-        )));
-    }
+    // No no-mux guard needed: `gost-plugin` implies `mux`, so the smux
+    // machinery `mux: true` (the upstream default) requires is always in
+    // the build whenever this module compiles.
 
     // mTLS: both halves or none — a lone cert or key is a config error.
     match (cert_pem, key_pem) {
@@ -391,9 +387,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: cert reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: cert reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
@@ -407,9 +402,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: key reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: key reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
@@ -600,25 +594,15 @@ pub async fn dial(
     if !cfg.mux {
         return Ok(stream);
     }
-    #[cfg(feature = "mux")]
-    {
-        let session = std::sync::Arc::new(
-            crate::mux::smux::Session::client_with_stream_buffer(
-                stream,
-                crate::mux::smux::MAX_RECEIVE_BUFFER,
-            )
-            .map_err(MeowError::Io)?,
-        );
-        let stream = session.open_stream().await.map_err(MeowError::Io)?;
-        Ok(Box::new(stream))
-    }
-    #[cfg(not(feature = "mux"))]
-    {
-        // Unreachable — `parse_opts` rejects mux=true without the feature.
-        Err(MeowError::Config(format!(
-            "{PLUGIN}: mux requires the `mux` cargo feature"
-        )))
-    }
+    let session = std::sync::Arc::new(
+        crate::mux::smux::Session::client_with_stream_buffer(
+            stream,
+            crate::mux::smux::MAX_RECEIVE_BUFFER,
+        )
+        .map_err(MeowError::Io)?,
+    );
+    let stream = session.open_stream().await.map_err(MeowError::Io)?;
+    Ok(Box::new(stream))
 }
 
 #[cfg(test)]
@@ -785,22 +769,31 @@ mod tests {
 
         let mut failures = Vec::new();
         for case in &cases {
-            // Without the `mux` feature the upstream mux default (`true`)
-            // is a parse error; neutralize it for inputs that do not
-            // exercise mux themselves.
-            let owned;
-            let input = if cfg!(feature = "mux") || case.input.contains("mux") {
-                case.input
-            } else {
-                owned = format!("{};mux=false", case.input);
-                &owned
-            };
-            let r = parse_opts(input);
+            let r = parse_opts(case.input);
             if !(case.check)(&r) {
                 failures.push(format!("{}: {r:?}", case.name));
             }
         }
         assert!(failures.is_empty(), "parse_opts failures: {failures:?}");
+    }
+
+    /// A rejected request path may carry query credentials. The parse error
+    /// is repeated as a dead placeholder's dial reason, so it names only the
+    /// field and the failure — never the value or a fragment of it.
+    #[test]
+    fn invalid_path_error_never_echoes_the_value() {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        let input = format!("mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value");
+        let err = parse_opts(&input).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Config error: gost-plugin: 'path' contains an invalid character"
+        );
+        assert!(!err.contains(PATH_TOKEN), "{err}");
+        for window in PATH_TOKEN.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(!err.contains(fragment), "{err}");
+        }
     }
 
     /// Empty values: `host` is a hard error, `path`/`name-cert-verify`/
@@ -854,9 +847,10 @@ mod tests {
         assert!(!cfg.headers.contains_key("host"));
     }
 
-    #[cfg(feature = "mux")]
+    // `gost-plugin` implies `mux`, so the smux path and this default are
+    // always compiled in whenever this module exists.
     #[test]
-    fn mux_default_true_under_mux_feature() {
+    fn mux_defaults_to_true() {
         let cfg = parse_opts("mode=websocket").unwrap();
         assert!(cfg.mux);
         assert!(!parse_opts("mode=websocket;mux=false").unwrap().mux);
@@ -865,7 +859,6 @@ mod tests {
     /// Full transport loopback: gost `dial` → WebSocket upgrade → smux
     /// session → echo.  The server side is a ws acceptor feeding a
     /// frame-level smux echo — the same wire shape a gost server speaks.
-    #[cfg(feature = "mux")]
     #[tokio::test]
     async fn dial_ws_smux_echo_round_trip() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

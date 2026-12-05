@@ -1,4 +1,4 @@
-use crate::raw::{HostsValue, RawConfig};
+use crate::raw::{RawConfig, RawHosts};
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
 use meow_common::DnsMode;
@@ -8,7 +8,7 @@ use meow_dns::resolver::{
 };
 use meow_dns::upstream::{NameServerEntry, NameServerUrl};
 use meow_dns::{DnsClient, HostOrIp, Resolver};
-use meow_rules::{RuleSet, RuleSetBehavior};
+use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -18,7 +18,7 @@ use tracing::warn;
 
 /// Upstream Go mihomo default for v4 fake-IP CIDR. Used when
 /// `enhanced-mode: fake-ip` is set but `fake-ip-range` is omitted.
-const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
+pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 
 /// `prior` is the resolver generation being replaced (config reload); its
 /// fake-IP pool is carried over when the configured range and store
@@ -34,9 +34,13 @@ pub async fn parse_dns(
     rule_providers: &HashMap<String, Arc<RuleProvider>>,
     prior: Option<&Resolver>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
     // become hard errors; transient resolution failures stay lenient.
     let strict = raw.strict.unwrap_or(false);
+    if let Some(n) = raw.dns.as_ref().and_then(|d| d.nftset.as_ref()) {
+        n.parse().map_err(|e| anyhow::anyhow!("dns.{e}"))?;
+    }
     let dns = match &raw.dns {
         Some(dns) if dns.enable.unwrap_or(false) => dns,
         _ => {
@@ -55,11 +59,16 @@ pub async fn parse_dns(
             );
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
-                resolver_slot: meow_dns::new_resolver_slot(Arc::clone(&resolver)),
+                // Disabled is published on the generation itself: a
+                // `type: dns` leaf serves SERVFAIL on it rather than
+                // dialling this stub's fallback upstream (issue #974).
+                resolver_slot: meow_dns::new_resolver_slot_state(Arc::clone(&resolver), false),
                 resolver,
                 listen_addr: None,
                 enabled: false,
                 proxy_resolver: None,
+                respect_rules_cell: None,
+                respect_rules_bootstrap: None,
             });
         }
     };
@@ -67,12 +76,271 @@ pub async fn parse_dns(
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
 
-    let main_urls = parse_nameserver_entries(dns.nameserver.as_deref().unwrap_or(&[]))?;
-    let fallback_urls = parse_nameserver_entries(dns.fallback.as_deref().unwrap_or(&[]))?;
-    let default_ns_urls =
-        parse_nameserver_entries(dns.default_nameserver.as_deref().unwrap_or(&[]))?;
-    let proxy_ns_urls =
-        parse_nameserver_entries(dns.proxy_server_nameserver.as_deref().unwrap_or(&[]))?;
+    // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
+    // so an entry that spells its own `?h3=` keeps the last word.
+    let prefer_h3 = dns.prefer_h3.unwrap_or(false);
+    let main_urls = parse_nameserver_entries(&prefer_h3_list(
+        dns.nameserver.as_deref().unwrap_or(&[]),
+        prefer_h3,
+    ))?;
+    let fallback_urls = parse_nameserver_entries(&prefer_h3_list(
+        dns.fallback.as_deref().unwrap_or(&[]),
+        prefer_h3,
+    ))?;
+    let default_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+        dns.default_nameserver.as_deref().unwrap_or(&[]),
+        prefer_h3,
+    ))?;
+    let proxy_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+        dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
+        prefer_h3,
+    ))?;
+    let direct_ns_urls = parse_nameserver_entries(&prefer_h3_list(
+        dns.direct_nameserver.as_deref().unwrap_or(&[]),
+        prefer_h3,
+    ))?;
+
+    // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
+    // URL strings until the policy builder parses them. Computed *before* the
+    // capability guard below: a policy-only config (`prefer-h3` with every DoH
+    // upstream under `nameserver-policy`) is exactly the case the raw strings
+    // would miss.
+    let effective_policy = dns
+        .nameserver_policy
+        .as_ref()
+        .map(|map| prefer_h3_policy_map(map, prefer_h3));
+    // The global `prefer-h3` does NOT apply to the node policy: proxy
+    // hostname resolution is latency-sensitive and a silent H3→H2 fallback
+    // would just time out. An explicit `?h3=` entry still works and
+    // is still capability-gated below.
+    let effective_proxy_policy = active_node_policy(raw).cloned();
+
+    // A `prefer-h3` / `?h3=` entry needs a build that can speak QUIC. Reject
+    // the config here — client construction would otherwise panic, which is a
+    // process abort rather than a config error (ADR-0002 Class A).
+    if !cfg!(feature = "dns-quic") {
+        let asks_h3 = |entries: &[NameServerEntry]| {
+            entries.iter().any(
+                |e| matches!(&e.url, meow_dns::NameServerUrl::Https { h3, .. } if h3.is_enabled()),
+            )
+        };
+        // Parse the effective values instead of matching substrings: the
+        // parser trims the `h3` value, so a hand-written list drifts (and a
+        // miss here reaches the panic in `build_single_resolver_with_proxy`).
+        let policy_asks_h3 = effective_policy.iter().chain(effective_proxy_policy.iter()).any(|map| {
+            map.values().any(|v| {
+                v.as_urls().iter().any(|s| {
+                    NameServerEntry::parse(s).is_ok_and(|e| {
+                        matches!(&e.url, meow_dns::NameServerUrl::Https { h3, .. } if h3.is_enabled())
+                    })
+                })
+            })
+        });
+        if asks_h3(&main_urls)
+            || asks_h3(&fallback_urls)
+            || asks_h3(&default_ns_urls)
+            || asks_h3(&proxy_ns_urls)
+            || asks_h3(&direct_ns_urls)
+            || policy_asks_h3
+        {
+            anyhow::bail!(
+                "dns.prefer-h3 / '?h3=' asks for DNS over HTTP/3, which requires a build \
+                 with the 'dns-quic' feature; this binary was built without it"
+            );
+        }
+    }
+
+    // mihomo `respect-rules`: route each untagged upstream's *own dial*
+    // through the tunnel's rule engine (see `RawDns::respect_rules`). The
+    // rule engine lives in the tunnel, which does not exist yet at this
+    // point, so the resolver carries a forwarding cell and the owning
+    // application publishes the real dialer afterwards.
+    //
+    // Tagging runs *before* the QUIC checks below on purpose: an explicitly
+    // tagged hostname `quic://`/`h3=true` upstream is refused at load (the
+    // QUIC peer is needed before the handshake, and a remote-resolution proxy
+    // cannot know it), while the rule-routed sentinel is exempt — its dialer
+    // bootstraps the hostname locally before the handshake. Tagging is pure —
+    // nothing here builds clients — so this ordering carries no panic risk.
+    let respect_rules = dns.respect_rules.unwrap_or(false);
+    let respect_rules_cell: Option<meow_dns::RespectRulesCell> = if respect_rules {
+        // mihomo parity: the bootstrap resolver for proxy server hostnames is
+        // mandatory — it is what stops a rule-routed DNS dial from re-entering
+        // itself. Everything below it (`proxy-server-nameserver`,
+        // `direct-nameserver`, the node policy) stays outside the rule-routed
+        // set for the same reason.
+        if proxy_ns_urls.is_empty() {
+            anyhow::bail!(
+                "dns.respect-rules is on but 'proxy-server-nameserver' is empty; mihomo requires \
+                 a bootstrap resolver for proxy server hostnames — add e.g. \
+                 'proxy-server-nameserver: [223.5.5.5]'"
+            );
+        }
+        if proxy_registry.contains_key(meow_dns::RESPECT_RULES_PROXY) {
+            anyhow::bail!(
+                "a proxy is named '{}', which collides with the reserved dns.respect-rules \
+                 routing entry; rename the proxy",
+                meow_dns::RESPECT_RULES_PROXY
+            );
+        }
+        // A nameserver *tag* naming the sentinel would pull a bootstrap
+        // resolver into the rule engine — the recursion the key must not
+        // have — and `circular_proxy_tags` cannot see it (the sentinel is not
+        // a real node). Reject it wherever a tag can appear.
+        for (entries, key) in [
+            (&main_urls, "dns.nameserver"),
+            (&fallback_urls, "dns.fallback"),
+            (&default_ns_urls, "dns.default-nameserver"),
+            (&proxy_ns_urls, "dns.proxy-server-nameserver"),
+            (&direct_ns_urls, "dns.direct-nameserver"),
+        ] {
+            reject_reserved_proxy_tag(entries, key)?;
+        }
+        for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
+            for value in map.values() {
+                for raw in value.as_urls() {
+                    // Unparseable entries fail the build elsewhere.
+                    if let Ok(entry) = NameServerEntry::parse(raw) {
+                        reject_reserved_proxy_tag(&[entry], "dns.nameserver-policy")?;
+                    }
+                }
+            }
+        }
+        // Fail closed (mihomo parity — config.go hard-requires
+        // default-nameserver for any dns.enable): without a
+        // default-nameserver there is no controlled bootstrap view, and a
+        // rule-routed hostname upstream would have nothing to resolve
+        // through at dial time. Falling back to system DNS is NOT an
+        // option here: the resolution happens at dial time, when meow's own
+        // listener may already be the system resolver — the bootstrap query
+        // would re-enter the live listener and recurse — and respect-rules
+        // exists precisely to control what system DNS would answer
+        // uncontrolled. IP-literal-only configs need no bootstrap and stay
+        // valid; entries with an explicit proxy tag resolve remotely.
+        if default_ns_urls.is_empty() {
+            let mut offender: Option<(&'static str, String)> = None;
+            // A tag exempts an entry only when it actually resolves to a
+            // proxy: the lenient policy builder degrades an unknown tag to
+            // `None` — the entry then joins the rule-routed set and keeps
+            // its hostname, exactly like an untagged entry, so it needs the
+            // bootstrap this scan enforces. Main/fallback unknown tags are
+            // hard errors elsewhere, so the same check there only decides
+            // which failure fires first. A hostname entry skipped only
+            // because its geosite matcher is not yet loaded still counts as
+            // needing bootstrap here — the skip is not permanent (a geo-DB
+            // refresh rebuilds the matchers), and mihomo hard-requires
+            // default-nameserver for any DNS configuration, so the
+            // conservative rejection is correct.
+            let tag_resolves = |entry: &NameServerEntry| {
+                entry
+                    .proxy
+                    .as_deref()
+                    .is_some_and(|name| proxy_registry.get(name).is_some())
+            };
+            let mut scan = |entries: &[NameServerEntry], key: &'static str| {
+                for entry in entries {
+                    if !tag_resolves(entry) && offender.is_none() {
+                        if let Some(host) = entry.url.needs_bootstrap() {
+                            offender = Some((key, host.to_string()));
+                        }
+                    }
+                }
+            };
+            scan(&main_urls, "dns.nameserver");
+            scan(&fallback_urls, "dns.fallback");
+            if let Some(policy_map) = effective_policy.as_ref() {
+                'outer: for value in policy_map.values() {
+                    for raw in value.as_urls() {
+                        if offender.is_some() {
+                            break 'outer;
+                        }
+                        // Unparseable entries fail the build elsewhere.
+                        if let Ok(entry) = NameServerEntry::parse(raw) {
+                            if !tag_resolves(&entry) {
+                                if let Some(host) = entry.url.needs_bootstrap() {
+                                    offender = Some(("dns.nameserver-policy", host.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((key, host)) = offender {
+                anyhow::bail!(
+                    "dns.respect-rules is on and '{key}' carries hostname upstream '{host}' \
+                     but 'default-nameserver' is empty: rule-routed hostname upstreams are \
+                     bootstrapped per dial through the default-nameserver resolver, so there \
+                     is nothing to resolve them through — add an IP-literal \
+                     'default-nameserver' (e.g. [223.5.5.5]), tag the entry with an explicit \
+                     proxy, or use an IP-literal upstream"
+                );
+            }
+        }
+        Some(meow_dns::new_respect_rules_cell())
+    } else {
+        None
+    };
+    // Bootstrap roots stay outside the rule-routed set, as in mihomo: only
+    // `default-nameserver` may bootstrap a policy/proxy-server hostname.
+    // Falling back to `nameserver`/`fallback` here would send *direct*
+    // bootstrap queries to an upstream the rules exist to route — and the
+    // entries are about to be tagged, so the pool would shrink anyway.
+    let policy_bootstrap_clients: Vec<Arc<DnsClient>> = if respect_rules {
+        if default_ns_urls.is_empty() {
+            warn!(
+                "dns.respect-rules: no 'default-nameserver' — untagged hostname entries in \
+                 the nameserver policies cannot be bootstrapped and are skipped, while an \
+                 untagged hostname in proxy-server-nameserver itself falls back to system \
+                 DNS at build time or fails resolution (a validly tagged entry resolves \
+                 remotely and needs neither); add an IP-literal default-nameserver \
+                 (rule-routed hostname upstreams already failed validation at load)"
+            );
+        }
+        build_policy_bootstrap_clients(&default_ns_urls, &[])
+    } else {
+        build_policy_bootstrap_clients(&default_ns_urls, &main_urls)
+    };
+    let respect_registry = respect_rules_cell.as_ref().map(|cell| {
+        let mut registry = proxy_registry.clone();
+        registry.insert(
+            smol_str::SmolStr::new(meow_dns::RESPECT_RULES_PROXY),
+            Arc::new(meow_dns::RespectRulesProxy::new(Arc::clone(cell)))
+                as Arc<dyn meow_common::Proxy>,
+        );
+        registry
+    });
+    let proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> =
+        respect_registry.as_ref().unwrap_or(proxy_registry);
+    let (main_urls, fallback_urls) = if respect_rules {
+        (
+            apply_respect_rules(main_urls),
+            apply_respect_rules(fallback_urls),
+        )
+    } else {
+        (main_urls, fallback_urls)
+    };
+
+    // QUIC needs the peer address before the handshake, so a proxied QUIC
+    // upstream cannot be resolved remotely by the adapter — refuse it at load
+    // rather than hanging every query on an unanswerable handshake.
+    for entry in main_urls
+        .iter()
+        .chain(fallback_urls.iter())
+        .chain(default_ns_urls.iter())
+        .chain(proxy_ns_urls.iter())
+        .chain(direct_ns_urls.iter())
+    {
+        reject_proxied_quic_hostname(entry)?;
+    }
+    for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
+        for value in map.values() {
+            for url in value.as_urls() {
+                if let Ok(entry) = NameServerEntry::parse(url) {
+                    reject_proxied_quic_hostname(&entry)?;
+                }
+            }
+        }
+    }
 
     let mode = match dns.enhanced_mode.as_deref() {
         Some("fake-ip") => DnsMode::FakeIp,
@@ -97,7 +365,8 @@ pub async fn parse_dns(
     // mihomo `proxy-server-nameserver`: a dedicated resolver used only for
     // proxy server hostnames (dns.Config.ProxyServer → ProxyServerHostResolver).
     // Normal mode — proxy server domains must never get fake IPs — and no
-    // fallback/policy; hostname URLs bootstrap via default-nameserver exactly
+    // fallback; its dedicated policy never affects ordinary queries.
+    // Hostname URLs bootstrap via default-nameserver exactly
     // like the main list. Hosts entries still apply (mihomo checks its global
     // hosts table before consulting any resolver), so it gets its own copy of
     // the hosts trie — DomainTrie is not Clone, hence the rebuild.
@@ -106,13 +375,38 @@ pub async fn parse_dns(
     } else {
         for (nameserver, proxy) in circular_proxy_tags(&proxy_ns_urls, proxy_registry) {
             warn!(
-                "dns.proxy-server-nameserver '{nameserver}' is tagged #{proxy}, but '{proxy}' is \
-                 itself reached by hostname — resolving that hostname is what this nameserver \
-                 exists to do, so the lookup re-enters the resolver, is fenced to hosts: + cache, \
-                 and falls through to the system resolver on a miss. Pin the node's server in \
-                 hosts:, give it an IP-literal server:, or drop the #{proxy} tag."
+                "dns.proxy-server-nameserver '{nameserver}' references proxy '{proxy}', but \
+                 '{proxy}' is itself reached by hostname — resolving that hostname is what \
+                 this nameserver exists to do, so the lookup re-enters the resolver, is \
+                 fenced to hosts: + cache, and falls through to the system resolver on a \
+                 miss. Pin the node's server in hosts:, give it an IP-literal server:, or \
+                 drop the proxy tag."
             );
         }
+        let proxy_policy = if let Some(map) = &effective_proxy_policy {
+            validate_node_policy_proxy_tags(map, proxy_registry)?;
+            let bootstrap = policy_bootstrap_clients.clone();
+            Some(
+                build_nameserver_policy(
+                    map,
+                    geosite.as_ref(),
+                    &bootstrap,
+                    proxy_registry,
+                    rule_providers,
+                    strict,
+                    false,
+                )
+                .await?
+                // Same exclusive flag as the main policy: it is a
+                // matched-entry semantic (the dedicated upstream owns the
+                // query, no fall-through on failure) — a policy MISS always
+                // falls through to `proxy_server_nameserver` regardless, so
+                // propagating the flag cannot strand uncovered hostnames.
+                .with_exclusive(dns.nameserver_policy_exclusive.unwrap_or(false)),
+            )
+        } else {
+            None
+        };
         let mut proxy_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         if use_hosts && use_system_hosts {
             merge_system_hosts(&mut proxy_hosts).await;
@@ -126,7 +420,7 @@ pub async fn parse_dns(
                 proxy_hosts,
                 use_hosts,
                 crate::effective_ipv6(raw.ipv6),
-                None,
+                proxy_policy,
                 None,
                 proxy_registry,
                 crate::is_offline_validate(),
@@ -136,26 +430,134 @@ pub async fn parse_dns(
         ))
     };
 
+    // mihomo `respect-rules` bootstrap parity: the dial-time resolution of a
+    // rule-routed *upstream* hostname runs on the `default-nameserver`
+    // resolver — in mihomo every list's clients are `transform`ed with the
+    // one `defaultResolver` (dns/resolver.go), so main, fallback and policy
+    // upstreams all share its DNS view. `proxy-server-nameserver` is a
+    // different view (it exists for *node* hostnames), and using it here can
+    // pick a different route — or fail outright on split-horizon views.
+    // `None` when the flag is off or the list is empty — in the empty case
+    // validation above already failed the load for any config that could
+    // need this resolver (a rule-routed hostname upstream), so a missing
+    // resolver here can never be reached by one.
+    let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
+        let mut bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        if use_hosts && use_system_hosts {
+            merge_system_hosts(&mut bootstrap_hosts).await;
+        }
+        Some(Arc::new(
+            Resolver::new_with_bootstrap_with_proxies(
+                default_ns_urls.clone(),
+                vec![],
+                vec![],
+                DnsMode::Normal,
+                bootstrap_hosts,
+                use_hosts,
+                // Deliberately dual-stack, ignoring the user `ipv6`
+                // preference — the repo invariant for DNS-infrastructure
+                // bootstrap (resolver.rs): a hostname upstream whose name
+                // only has AAAA records must stay dialable. The `ipv6` flag
+                // governs resolution for proxied/direct traffic, not DNS
+                // infrastructure connectivity, and this resolver only ever
+                // serves upstream bootstrap.
+                true,
+                None,
+                None,
+                proxy_registry,
+                crate::is_offline_validate(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?,
+        ))
+    } else {
+        None
+    };
+
     // Build nameserver-policy if configured.
-    let policy = if let Some(nsp_map) = &dns.nameserver_policy {
+    let policy = if let Some(nsp_map) = &effective_policy {
         if nsp_map.is_empty() {
             None
         } else {
-            let bootstrap_clients = build_policy_bootstrap_clients(&default_ns_urls, &main_urls);
-            Some(
-                build_nameserver_policy(
+            let bootstrap_clients = policy_bootstrap_clients.clone();
+            let mut policy = build_nameserver_policy(
+                nsp_map,
+                geosite.as_ref(),
+                &bootstrap_clients,
+                proxy_registry,
+                rule_providers,
+                strict,
+                respect_rules,
+            )
+            .await?;
+            if let Some(exclusive) = dns.nameserver_policy_exclusive {
+                policy = policy.with_exclusive(exclusive);
+            }
+            Some(policy)
+        }
+    } else {
+        None
+    };
+
+    // mihomo `direct-nameserver`: the resolver `DIRECT` outbounds use for
+    // their destination hostnames (dns.Config.DirectServer →
+    // DirectHostResolver). Built like the proxy-server resolver — Normal
+    // mode, no fallback, own hosts trie, bootstrapped via
+    // default-nameserver — except `direct-nameserver-follow-policy` lets it
+    // share the main nameserver-policy (its own copy: policy clients are
+    // owned per resolver).
+    let direct_resolver = if direct_ns_urls.is_empty() {
+        None
+    } else {
+        let direct_policy = match &effective_policy {
+            Some(nsp_map)
+                if !nsp_map.is_empty() && dns.direct_nameserver_follow_policy.unwrap_or(false) =>
+            {
+                let bootstrap_clients = policy_bootstrap_clients.clone();
+                // `direct-nameserver-follow-policy` reuses the *main* policy,
+                // so it keeps the main policy's rule routing: the exemption
+                // covers the `direct-nameserver` list itself, not the
+                // upstreams its policy borrows (mihomo hands the direct
+                // resolver the same `[]Policy` slice under
+                // `DirectFollowPolicy`).
+                let mut policy = build_nameserver_policy(
                     nsp_map,
                     geosite.as_ref(),
                     &bootstrap_clients,
                     proxy_registry,
                     rule_providers,
                     strict,
+                    respect_rules,
                 )
-                .await?,
-            )
+                .await?;
+                if let Some(exclusive) = dns.nameserver_policy_exclusive {
+                    policy = policy.with_exclusive(exclusive);
+                }
+                Some(policy)
+            }
+            _ => None,
+        };
+        let mut direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        if use_hosts && use_system_hosts {
+            merge_system_hosts(&mut direct_hosts).await;
         }
-    } else {
-        None
+        Some(Arc::new(
+            Resolver::new_with_bootstrap_with_proxies(
+                direct_ns_urls,
+                vec![],
+                default_ns_urls.clone(),
+                DnsMode::Normal,
+                direct_hosts,
+                use_hosts,
+                crate::effective_ipv6(raw.ipv6),
+                direct_policy,
+                None,
+                proxy_registry,
+                crate::is_offline_validate(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?,
+        ))
     };
 
     // Build fallback-filter only when fallback nameservers are configured.
@@ -194,7 +596,48 @@ pub async fn parse_dns(
     // silently fall back to the upstream resolver, which is a user-surprising
     // privacy regression.
     if mode == DnsMode::FakeIp {
-        install_fakeip(&mut resolver, dns, cache_dir, prior).await?;
+        // `profile.store-fake-ip` > `dns.store-fake-ip` > false — resolved
+        // once for both family pools so a spelling flip can't leave v4/v6
+        // disagreeing about persistence (issue #974).
+        let persist = crate::resolve_profile(raw).store_fake_ip;
+        install_fakeip(&mut resolver, dns, cache_dir, prior, strict, persist).await?;
+        if let Some(range) = &dns.fake_ip_range6 {
+            let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
+                anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
+            })?;
+            if !crate::effective_ipv6(raw.ipv6) {
+                warn!(
+                    "dns.fake-ip-range6 is set but 'ipv6' is disabled — the \
+                     pool installs yet AAAA queries never consult it"
+                );
+            }
+            let mut v6 = dns.clone();
+            v6.fake_ip_range = Some(prefix.to_string());
+            install_fakeip(&mut resolver, &v6, cache_dir, prior, strict, persist).await?;
+        }
+    } else {
+        // Dead-key observability for the fake-IP ranges: a user who pairs
+        // them with `enhanced-mode: redir-host` (or a typo) otherwise gets a
+        // silently inert block of config.
+        for (key, set) in [
+            ("fake-ip-range", dns.fake_ip_range.is_some()),
+            ("fake-ip-range6", dns.fake_ip_range6.is_some()),
+        ] {
+            if set {
+                warn!("dns.{key} is set but enhanced-mode is not 'fake-ip' — ignored");
+            }
+        }
+    }
+    let response_rules = crate::dns_response_rules::build(
+        dns.response_rules.as_deref().unwrap_or(&[]),
+        geosite.as_ref(),
+        rule_providers,
+    )?;
+    resolver
+        .set_response_rules(response_rules)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(direct) = direct_resolver {
+        resolver.set_direct_resolver(direct);
     }
 
     let resolver = Arc::new(resolver);
@@ -204,6 +647,8 @@ pub async fn parse_dns(
         listen_addr,
         enabled: true,
         proxy_resolver,
+        respect_rules_cell,
+        respect_rules_bootstrap,
     })
 }
 
@@ -212,6 +657,10 @@ async fn install_fakeip(
     dns: &crate::raw::RawDns,
     cache_dir: Option<&std::path::Path>,
     prior: Option<&Resolver>,
+    strict: bool,
+    // The profile-resolved persistence flag — `profile.store-fake-ip`
+    // already folded over `dns.store-fake-ip` by the caller (issue #974).
+    persist: bool,
 ) -> Result<(), anyhow::Error> {
     let range_str = dns
         .fake_ip_range
@@ -221,12 +670,13 @@ async fn install_fakeip(
         .parse()
         .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{range_str}' is not a valid CIDR: {e}"))?;
 
-    let persist = dns.store_fake_ip.unwrap_or(false);
-
     // The file this generation would bind to, when persisting. Computed
     // before the reuse check so the check can compare store identity, not
-    // just store kind.
-    let wanted_store_path = persist.then(|| {
+    // just store kind. A `-t` validation run takes the memory path like
+    // `persist: false` — `FileStore::open_async` would both touch the
+    // cache dir and spawn a debounce flush task, two side effects an
+    // offline candidate must not run (issue #974).
+    let wanted_store_path = (persist && !crate::is_offline_validate()).then(|| {
         // `cache_dir` is `None` for a `--config-string` run — the launch
         // CWD is not the daemon's to write into, so persist under the
         // resolved home (same base geodata defaults use) instead of
@@ -287,6 +737,13 @@ async fn install_fakeip(
 
     // Skipper: fake-ip-filter patterns + optional fake-ip-filter-mode.
     let patterns = dns.fake_ip_filter.clone().unwrap_or_default();
+    for p in &patterns {
+        // Dead trie keys by the same shape as `hosts:` — an empty label
+        // strands an unreachable node, and an all-dots/prefix-only body is
+        // refused by `Skipper`'s own insert (issue #822 shape). Surface
+        // both rather than let the entry sit silently dead.
+        check_domain_key("dns.fake-ip-filter", p, strict)?;
+    }
     let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
         Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
         Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
@@ -322,8 +779,9 @@ fn same_store(existing: Option<&std::path::Path>, wanted: Option<&std::path::Pat
     }
 }
 
-/// `#PROXY`-tagged `dns.proxy-server-nameserver` entries whose proxy cannot be
-/// dialled without this very resolver, as `(nameserver, proxy name)` pairs.
+/// Proxy-tagged (`#PROXY` / `?proxy=`) `dns.proxy-server-nameserver` entries
+/// whose proxy cannot be dialled without this very resolver, as
+/// `(nameserver, proxy name)` pairs.
 ///
 /// A tag here is legitimate when the named node has an IP-literal `server:` —
 /// `meow_common::resolve_addrs` short-circuits literals, so the hook is never
@@ -370,6 +828,115 @@ fn is_ip_literal_addr(addr: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
 }
 
+/// Refuse a `?proxy=`-tagged QUIC entry whose server is a hostname.
+///
+/// A proxied hostname upstream is resolved by the adapter, so the QUIC peer
+/// address is unknown until after the handshake — but quiche must know it
+/// before, and drops packets from a path it did not dial. The failure mode is
+/// a hung query, so the config is refused instead.
+fn reject_proxied_quic_hostname(entry: &NameServerEntry) -> Result<(), anyhow::Error> {
+    if entry.proxy.is_none() || entry.url.needs_bootstrap().is_none() {
+        return Ok(());
+    }
+    // The respect-rules sentinel is exempt: its dialer resolves the hostname
+    // *locally* before the rule scan and pins writes to the answer, so the
+    // QUIC peer is known before the handshake — the shape mihomo's
+    // `dns/doq.go` relies on (bootstrap first, original hostname kept for
+    // TLS). An explicit `#PROXY` tag is remote resolution, still refused.
+    if entry.proxy.as_deref() == Some(meow_dns::RESPECT_RULES_PROXY) {
+        return Ok(());
+    }
+    let quic = match &entry.url {
+        meow_dns::NameServerUrl::Quic { .. } => true,
+        meow_dns::NameServerUrl::Https { h3, .. } => h3.is_enabled(),
+        _ => false,
+    };
+    if !quic {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "nameserver '{}': a QUIC upstream (quic:// or ?h3=) dialed through a proxy needs \
+         an IP-literal server address — the QUIC peer must be known before the handshake, \
+         and a proxied hostname is resolved by the adapter. Use the IP, or drop the proxy \
+         tag",
+        entry.url
+    )
+}
+
+/// Append `?h3=prefer` to one nameserver URL when `prefer_h3` is on.
+///
+/// Only `https://` entries are touched, and only when the entry does not
+/// already carry an `h3=` decision of its own — the same "global flag, local
+/// override" rule mihomo applies, expressed **before** parsing so
+/// `nameserver-policy` values (still strings at that point) get it too.
+fn prefer_h3_url(raw: &str, prefer_h3: bool) -> String {
+    if !prefer_h3 {
+        return raw.to_string();
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") || has_h3_parameter(trimmed) {
+        return raw.to_string();
+    }
+    // Keep the `#sni` fragment last: the parameter section belongs to the
+    // URL, the fragment to meow-rs's SNI override.
+    let (head, fragment) = match trimmed.find('#') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    // Extend an existing parameter section, or open one.
+    let separator = match head.rfind('?') {
+        Some(idx) if head[idx + 1..].split('&').any(is_param_key_segment) => '&',
+        _ => '?',
+    };
+    format!("{head}{separator}h3=prefer{fragment}")
+}
+
+/// `true` when any `?` section of `url` already sets an `h3` key.
+fn has_h3_parameter(url: &str) -> bool {
+    url.split('?')
+        .skip(1)
+        .flat_map(|section| section.split('&'))
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("h3"))
+}
+
+/// A `k=v` segment names a nameserver parameter key (`proxy` / `h3`).
+fn is_param_key_segment(kv: &str) -> bool {
+    kv.split_once('=').is_some_and(|(k, _)| {
+        let k = k.trim();
+        k.eq_ignore_ascii_case("proxy") || k.eq_ignore_ascii_case("h3")
+    })
+}
+
+fn prefer_h3_list(servers: &[String], prefer_h3: bool) -> Vec<String> {
+    servers
+        .iter()
+        .map(|s| prefer_h3_url(s, prefer_h3))
+        .collect()
+}
+
+fn prefer_h3_policy_map(
+    map: &crate::raw::RawNameserverPolicy,
+    prefer_h3: bool,
+) -> crate::raw::RawNameserverPolicy {
+    if !prefer_h3 {
+        return map.clone();
+    }
+    map.iter()
+        .map(|(key, value)| {
+            let value = match value {
+                crate::raw::RawNspValue::One(s) => {
+                    crate::raw::RawNspValue::One(prefer_h3_url(s, true))
+                }
+                crate::raw::RawNspValue::Many(list) => crate::raw::RawNspValue::Many(
+                    list.iter().map(|s| prefer_h3_url(s, true)).collect(),
+                ),
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
 /// Parse nameserver strings into `NameServerEntry`s — every entry must
 /// parse or load fails. No silent warn-and-drop.
 fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, anyhow::Error> {
@@ -396,17 +963,109 @@ fn parse_nameserver_urls(servers: &[String]) -> Result<Vec<NameServerUrl>, anyho
 /// whether the resolver build must load the candidate's rule-providers
 /// rather than a possibly-stale live registry (issue #514).
 pub fn dns_needs_rule_providers(raw: &crate::raw::RawConfig) -> bool {
-    raw.dns
-        .as_ref()
-        .and_then(|d| d.nameserver_policy.as_ref())
-        .is_some_and(|m| {
-            // Expand per segment like `build_nameserver_policy` — a mixed
-            // key (`"+.corp.example,rule-set:x"`) puts the prefix on a
-            // non-leading segment the whole-key check would miss.
-            m.keys()
-                .flat_map(|k| expand_policy_keys(k))
-                .any(|ek| ek.to_ascii_lowercase().starts_with("rule-set:"))
-        })
+    dns_policy_keys(raw)
+        .flat_map(expand_policy_keys)
+        .any(|key| key.to_ascii_lowercase().starts_with("rule-set:"))
+}
+
+/// Domain conditions that require candidate-generation provider/geosite state.
+pub(crate) fn dns_policy_keys(raw: &crate::raw::RawConfig) -> impl Iterator<Item = &str> {
+    raw.dns.iter().flat_map(|dns| {
+        dns.nameserver_policy
+            .iter()
+            .chain(active_node_policy(raw))
+            .flat_map(|map| map.keys().map(String::as_str))
+            .chain(
+                dns.response_rules
+                    .iter()
+                    .flatten()
+                    .map(|rule| rule.matcher.as_str()),
+            )
+    })
+}
+
+/// Like mihomo, this map is inert without an enabled, dedicated node resolver.
+fn active_node_policy(raw: &RawConfig) -> Option<&crate::raw::RawNameserverPolicy> {
+    let dns = raw.dns.as_ref()?;
+    if !dns.enable.unwrap_or(false)
+        || dns
+            .proxy_server_nameserver
+            .as_deref()
+            .unwrap_or(&[])
+            .is_empty()
+    {
+        return None;
+    }
+    dns.proxy_server_nameserver_policy.as_ref()
+}
+
+/// Run before provider fetching at startup and reload. A remote condition
+/// cannot depend on the node resolver whose policy it is needed to construct.
+/// Inline/file providers are independent. Remote providers may redirect to a
+/// hostname or route through a node even from an IP-literal URL, so they cannot
+/// prove this property yet. A cached payload does not waive the refresh risk.
+pub(crate) fn validate_node_policy_sources(raw: &RawConfig) -> anyhow::Result<()> {
+    let Some(map) = active_node_policy(raw) else {
+        return Ok(());
+    };
+    for key in map.keys().flat_map(|key| expand_policy_keys(key)) {
+        if !key.to_ascii_lowercase().starts_with("rule-set:") {
+            continue;
+        }
+        let name = key["rule-set:".len()..].trim();
+        let Some(provider) = raw
+            .rule_providers
+            .as_ref()
+            .and_then(|providers| providers.get(name))
+        else {
+            continue; // The shared policy builder reports missing providers.
+        };
+        // Allowlist, not denylist: only provider types proven independent of
+        // the node resolver may feed its policy. Any new remote type must
+        // re-justify itself here before it is allowed through.
+        anyhow::ensure!(
+            provider.provider_type.eq_ignore_ascii_case("file")
+                || provider.provider_type.eq_ignore_ascii_case("inline"),
+            "dns.proxy-server-nameserver-policy: rule-set '{name}' needs independent bootstrap; use an inline or file provider (remote fetches can redirect or route via a node that re-enters this node resolver)"
+        );
+    }
+    Ok(())
+}
+
+/// New node policies fail closed on a proxy whose endpoint resolution can
+/// re-enter this very resolver. Keep the legacy base-list warning unchanged.
+fn validate_node_policy_proxy_tags(
+    map: &crate::raw::RawNameserverPolicy,
+    registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+) -> anyhow::Result<()> {
+    for value in map.values() {
+        for url in value.as_urls() {
+            let entry = NameServerEntry::parse(url)
+                .map_err(|error| anyhow::anyhow!("dns.proxy-server-nameserver-policy: {error}"))?;
+            if let Some(name) = entry.proxy {
+                let proxy = registry.get(name.as_str()).ok_or_else(|| {
+                    anyhow::anyhow!("dns.proxy-server-nameserver-policy: unknown proxy '{name}'")
+                })?;
+                // A selected REJECT/PASS has no live carrier, but changing
+                // that selection cannot waive a configured bootstrap dependency.
+                let configured_chain = proxy.has_configured_dialer();
+                let chained = configured_chain
+                    || [meow_common::Network::Tcp, meow_common::Network::Udp]
+                        .into_iter()
+                        .any(|network| {
+                            proxy
+                                .dialer_hop(&meow_common::Metadata {
+                                    network,
+                                    ..Default::default()
+                                })
+                                .is_some()
+                        });
+                anyhow::ensure!(is_ip_literal_addr(proxy.addr()) && !chained,
+                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build a `NameserverPolicy` from the raw YAML map.
@@ -417,10 +1076,16 @@ pub fn dns_needs_rule_providers(raw: &crate::raw::RawConfig) -> bool {
 /// lookup so background refreshes take effect automatically.
 /// Other prefixed patterns (anything with `:`) warn once and skip.
 ///
+/// `map` is a [`crate::raw::RawNameserverPolicy`]: its iteration order is
+/// the YAML document order, which IS the lookup priority — domain keys
+/// merge into the open `Domains` arm, `geosite:`/`rule-set:` keys append
+/// `Matcher` arms, and the first matching arm wins (mihomo
+/// `parseNameServerPolicy` + `makePolicy` parity).
+///
 /// An entry with no valid nameservers after skipping → hard error.
 /// Class A per ADR-0002: DNS leakage risk for internal/corporate domains.
 async fn build_nameserver_policy(
-    map: &HashMap<String, crate::raw::RawNspValue>,
+    map: &crate::raw::RawNameserverPolicy,
     geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
     bootstrap_clients: &[Arc<DnsClient>],
     proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
@@ -431,10 +1096,14 @@ async fn build_nameserver_policy(
     // Resolution-dependent skips (bootstrap lookup failed, no addresses)
     // stay lenient: those are transient, not config defects.
     strict: bool,
+    // `dns.respect-rules`: untagged policy upstreams join the rule-routed
+    // set instead of dialling direct (see `RawDns::respect_rules`).
+    respect_rules: bool,
 ) -> Result<NameserverPolicy, anyhow::Error> {
     let mut policy = NameserverPolicy::new();
     let mut warned_unsupported_prefix = false;
     let mut warned_missing_geosite = false;
+    let mut placed_matchers: Vec<PlacedMatcher<'_>> = Vec::new();
 
     for (key, value) in map {
         let mut patterns = Vec::new();
@@ -449,6 +1118,7 @@ async fn build_nameserver_policy(
                              (strict mode)"
                         ));
                     }
+                    patterns.push(PolicyPattern::Skipped);
                     continue;
                 }
                 let Some(db) = geosite else {
@@ -470,13 +1140,15 @@ async fn build_nameserver_policy(
                         );
                         warned_missing_geosite = true;
                     }
+                    patterns.push(PolicyPattern::Skipped);
                     continue;
                 };
                 let category = category.to_string();
                 let db = Arc::clone(db);
-                patterns.push(PolicyPattern::Matcher(Arc::new(move |domain| {
-                    db.lookup(&category, domain)
-                })));
+                patterns.push(PolicyPattern::Matcher {
+                    key: expanded_key.clone(),
+                    matcher: Arc::new(move |domain| db.lookup(&category, domain)),
+                });
                 continue;
             }
 
@@ -491,6 +1163,7 @@ async fn build_nameserver_policy(
                              name (strict mode)"
                         ));
                     }
+                    patterns.push(PolicyPattern::Skipped);
                     continue;
                 }
                 let provider = rule_providers.get(name).ok_or_else(|| {
@@ -517,9 +1190,10 @@ async fn build_nameserver_policy(
                 // #553), so refreshes are seen here without cloning a
                 // snapshot `Arc` per query.
                 let provider = Arc::clone(provider);
-                patterns.push(PolicyPattern::Matcher(Arc::new(move |domain: &str| {
-                    provider.matches_domain(domain)
-                })));
+                patterns.push(PolicyPattern::Matcher {
+                    key: expanded_key.clone(),
+                    matcher: Arc::new(move |domain: &str| provider.matches_domain(domain)),
+                });
                 continue;
             }
 
@@ -540,31 +1214,67 @@ async fn build_nameserver_policy(
                     );
                     warned_unsupported_prefix = true;
                 }
+                patterns.push(PolicyPattern::Skipped);
                 continue;
             }
 
-            if key_lower.starts_with("+.") {
-                patterns.push(PolicyPattern::Wildcard(key_lower));
-            } else if !key_lower.is_empty() {
-                patterns.push(PolicyPattern::Exact(key_lower));
+            // Upstream `parseNameServerPolicy` (config_config.go) validates
+            // every non-prefixed domain key with `ValidAndSplitDomain`, and
+            // `makePolicy` inserts each run of them into one
+            // `domainTriePolicy` (`DomainTrie.Insert`). Bare, `+.`, `*.` and
+            // `.` keys all go into the open domain arm's trie the same way.
+            // meow stays lenient on degenerate keys: the trie drops an empty
+            // rest (`+.`), and a mid-string `*` (e.g. `a.*.b`) is a literal
+            // label only an identical query matches (DR-B F4/F15 unchanged).
+            if !key_lower.is_empty() {
+                // As in `hosts:` — the arm still gets the pattern (its
+                // node is simply unreachable, or refused outright); the
+                // warn only surfaces the dead key. Strict mirrors the
+                // prefixed-key rule.
+                check_domain_key("nameserver-policy", &expanded_key, strict)?;
+                patterns.push(PolicyPattern::Domain(key_lower));
             }
         }
 
-        if patterns.is_empty() {
+        if !patterns
+            .iter()
+            .any(|pattern| !matches!(pattern, PolicyPattern::Skipped))
+        {
+            // Nothing to route, but a skipped matcher key still ends the
+            // open domain arm, exactly as its own arm would have.
+            if !patterns.is_empty() {
+                policy.close_domain_arm();
+            }
             continue;
         }
-
-        let resolvers =
-            build_policy_resolvers(key, value, bootstrap_clients, proxy_registry, strict).await?;
+        let resolvers = build_policy_resolvers(
+            key,
+            value,
+            bootstrap_clients,
+            proxy_registry,
+            strict,
+            respect_rules,
+        )
+        .await?;
 
         let entry = PolicyEntry {
             nameservers: resolvers,
         };
         for pattern in patterns {
             match pattern {
-                PolicyPattern::Exact(domain) => policy.insert_exact(domain, entry.clone()),
-                PolicyPattern::Wildcard(pattern) => policy.insert_wildcard(&pattern, entry.clone()),
-                PolicyPattern::Matcher(matcher) => policy.insert_matcher(matcher, entry.clone()),
+                PolicyPattern::Domain(domain) => {
+                    warn_if_shadowed(&domain, value, &placed_matchers);
+                    policy.insert_wildcard(&domain, entry.clone());
+                }
+                PolicyPattern::Matcher { key, matcher } => {
+                    policy.insert_matcher(Arc::clone(&matcher), entry.clone());
+                    placed_matchers.push(PlacedMatcher {
+                        key,
+                        value,
+                        matcher,
+                    });
+                }
+                PolicyPattern::Skipped => policy.close_domain_arm(),
             }
         }
     }
@@ -573,9 +1283,48 @@ async fn build_nameserver_policy(
 }
 
 enum PolicyPattern {
-    Exact(String),
-    Wildcard(String),
-    Matcher(NameserverPolicyMatcher),
+    /// A domain key (bare, `+.`, `*.` or `.`) for the open domain arm.
+    Domain(String),
+    /// A `geosite:`/`rule-set:` key: an arm of its own.
+    Matcher {
+        key: String,
+        matcher: NameserverPolicyMatcher,
+    },
+    /// A matcher-shaped key skipped in lenient mode (no geosite DB, an
+    /// empty name, an unsupported prefix). It adds no arm but still ends
+    /// the open domain arm, so the domain keys around it keep the
+    /// precedence they have when the key loads.
+    Skipped,
+}
+
+/// A matcher arm already in the policy, with the key and value it came from.
+struct PlacedMatcher<'a> {
+    key: String,
+    value: &'a crate::raw::RawNspValue,
+    matcher: NameserverPolicyMatcher,
+}
+
+/// Warn when a domain key is written below a matcher arm that already
+/// matches it. The first matching arm wins, so that domain never reaches
+/// the key's nameservers. Bare and `+.` keys are probed with the domain
+/// they name; `*.`/`.` keys never cover it and are not checked. An earlier
+/// arm with the same nameservers routes identically and stays quiet.
+fn warn_if_shadowed(pattern: &str, value: &crate::raw::RawNspValue, placed: &[PlacedMatcher<'_>]) {
+    if pattern.starts_with("*.") || pattern.starts_with('.') {
+        return;
+    }
+    let domain = pattern.strip_prefix("+.").unwrap_or(pattern);
+    if let Some(earlier) = placed
+        .iter()
+        .find(|earlier| earlier.value != value && (earlier.matcher)(domain))
+    {
+        warn!(
+            "nameserver-policy: '{pattern}' is written after '{}', which already matches \
+             '{domain}'; the first matching key wins, so move '{pattern}' above it to \
+             override it",
+            earlier.key
+        );
+    }
 }
 
 pub(crate) fn expand_policy_keys(key: &str) -> Vec<String> {
@@ -623,12 +1372,14 @@ fn build_policy_bootstrap_clients(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_policy_resolvers(
     key: &str,
     value: &crate::raw::RawNspValue,
     bootstrap_clients: &[Arc<DnsClient>],
     proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
     strict: bool,
+    respect_rules: bool,
 ) -> Result<Vec<Arc<meow_dns::DnsClient>>, anyhow::Error> {
     let url_strs = value.as_urls();
     let empty_resolved = HashMap::new();
@@ -636,17 +1387,34 @@ async fn build_policy_resolvers(
     for url_str in &url_strs {
         match NameServerEntry::parse(url_str) {
             Ok(entry) => {
-                let Some(url) =
-                    resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
-                else {
-                    continue;
-                };
-                // `#PROXY` fragment: route this upstream's exchanges through
-                // the named adapter, matching the nameserver/fallback entry
-                // semantics (issue #67 phase 2, ADR-0012). An unknown name
-                // degrades to a direct dial like the main path does — under
-                // `strict` that silent downgrade is a hard error instead
-                // (issue #533 review).
+                // Migration aid identical to the main/fallback path in
+                // `Resolver::new_with_bootstrap_with_proxies`: `#X` on a
+                // tls:///https:// entry is SNI, so a migrated config that
+                // meant it as a proxy tag warns here instead of silently
+                // losing its routing intent.
+                if entry.proxy.is_none() {
+                    let sni = match &entry.url {
+                        NameServerUrl::Tls { sni, .. } | NameServerUrl::Https { sni, .. } => {
+                            sni.as_str()
+                        }
+                        _ => "",
+                    };
+                    if !sni.is_empty() && proxy_registry.contains_key(sni) {
+                        warn!(
+                            "nameserver-policy entry '{}': URL '{}' looks like it tags proxy \
+                             '{}' with '#': `#X` on encrypted entries is SNI — did you mean \
+                             `?proxy=X`?",
+                            key, url_str, sni
+                        );
+                    }
+                }
+                // `#PROXY` fragment / `?proxy=` parameter: resolve the
+                // tag to a registry handle *before* deciding whether to
+                // skip local bootstrap — only a tag that resolved keeps
+                // the remote-resolution semantics below (r15 review M3).
+                // An unknown name degrades to a direct dial like the main
+                // path does — under `strict` that silent downgrade is a
+                // hard error instead (issue #533 review).
                 let proxy = match entry.proxy.as_deref() {
                     Some(name) => match proxy_registry.get(name).cloned() {
                         Some(handle) => Some(handle),
@@ -659,13 +1427,77 @@ async fn build_policy_resolvers(
                         None => {
                             warn!(
                                 "nameserver-policy entry '{}': URL '{}' references unknown \
-                                proxy '{}'; dialing direct",
+                                proxy '{}'; ignoring the tag — resolving locally and \
+                                dialing direct",
                                 key, url_str, name
                             );
                             None
                         }
                     },
                     None => None,
+                };
+                // A proxied hostname upstream is resolved *remotely* by
+                // the proxy (mihomo `newDNSDialer` semantics) — running
+                // policy bootstrap on it would defeat the remote-
+                // resolution intent and fail outright for names that are
+                // unresolvable locally. Skip it like the main/fallback
+                // path does (`Resolver` step 2) — but only when the tag
+                // actually resolved to a handle: an unknown name degrades
+                // to the untagged path above, so its hostname still goes
+                // through bootstrap exactly like an untagged entry.
+                //
+                // `dns.respect-rules`: an untagged entry joins the
+                // rule-routed set (`RawDns::respect_rules`). Like a tagged
+                // entry it keeps its hostname: the rule-routed dialer
+                // resolves the name per dial — so `DOMAIN` rules can match
+                // it, `IP-CIDR`/`GEOIP` see the current address, and a
+                // renumbered upstream is picked up — exactly as mihomo,
+                // where every list's hostname upstream is bootstrapped at
+                // dial time through the default resolver. Freezing the
+                // startup address here instead would route the frozen IP
+                // (usually straight to `MATCH,DIRECT`) for the resolver
+                // generation's whole lifetime.
+                let tagged_route = proxy.is_some();
+                let mut rule_routed = false;
+                let proxy = match proxy {
+                    Some(handle) => Some(handle),
+                    // Fail closed: an unproxied client here would silently
+                    // dial a `respect-rules` upstream direct, which is the
+                    // one thing the flag must never do.
+                    None if respect_rules => {
+                        rule_routed = true;
+                        Some(
+                            proxy_registry
+                                .get(meow_dns::RESPECT_RULES_PROXY)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "nameserver-policy entry '{key}': dns.respect-rules is on \
+                                         but the rule-routed entry is missing from the proxy \
+                                         registry"
+                                    )
+                                })?,
+                        )
+                    }
+                    None => None,
+                };
+                let url = if tagged_route || rule_routed {
+                    Some(entry.url)
+                } else if crate::is_offline_validate() {
+                    // Offline validation substitutes the unreachable
+                    // placeholder synchronously. `-t` performs no real I/O,
+                    // so the whole build polls as one unbroken cascade on the
+                    // caller's stack; descending into the async lookup
+                    // machinery here — work offline mode never executes —
+                    // is what tips a Windows main thread (1 MiB) over in
+                    // debug builds. The runtime path below keeps the full
+                    // resolution, where genuine awaits break the cascade.
+                    offline_policy_url(entry.url, key, url_str, bootstrap_clients)
+                } else {
+                    resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
+                };
+                let Some(url) = url else {
+                    continue;
                 };
                 let resolver =
                     Resolver::build_single_resolver_with_proxy(&url, &empty_resolved, proxy);
@@ -695,6 +1527,124 @@ async fn build_policy_resolvers(
     }
 
     Ok(resolvers)
+}
+
+/// mihomo `respect-rules`, per entry: tag the entry with the rule-routed
+/// sentinel so the built client dials through the resolver's cell.
+///
+/// No address resolution happens here. mihomo resolves the nameserver
+/// hostname **per dial** (`DNSDialer.DialContext` → `ResolveIPWithResolver`)
+/// and keeps `Host` while filling `DstIP`, so `DOMAIN,<upstream-host>,<proxy>`
+/// rules can match and IP rules see a fresh answer. Rewriting the URL to an IP
+/// here would freeze the address (ignoring TTL/rotation) and turn the metadata
+/// host into a literal — quietly changing rule outcomes, and leaving untagged
+/// bootstrap traffic on an upstream the rules were meant to route.
+fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            // An explicit tag is the operator's own route decision; `rcode://`
+            // entries never dial at all.
+            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+                entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
+            }
+            entry
+        })
+        .collect()
+}
+
+/// Reject a nameserver tag that names the reserved rule-routing sentinel.
+fn reject_reserved_proxy_tag(entries: &[NameServerEntry], key: &str) -> Result<(), anyhow::Error> {
+    for entry in entries {
+        if entry.proxy.as_deref() == Some(meow_dns::RESPECT_RULES_PROXY) {
+            anyhow::bail!(
+                "{key}: proxy tag '{}' is reserved for dns.respect-rules; rename the tag",
+                meow_dns::RESPECT_RULES_PROXY
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Offline-validation counterpart of [`resolve_policy_hostname_url`]: no
+/// resolution is ever attempted, so the substitution needs no async machinery
+/// at all. The ordering matches the runtime path exactly — the
+/// no-bootstrap-clients skip runs first so `-t` reproduces the runtime
+/// "no valid nameservers" verdict instead of green-lighting a config that
+/// cannot start — then the RFC 5737 TEST-NET-1 placeholder stands in for the
+/// bootstrap result, keeping the entry structural on an isolated host.
+fn offline_policy_url(
+    url: NameServerUrl,
+    key: &str,
+    url_str: &str,
+    bootstrap_clients: &[Arc<DnsClient>],
+) -> Option<NameServerUrl> {
+    let host = match &url {
+        NameServerUrl::Udp {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Tcp {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Tls {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Https {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Quic {
+            addr: HostOrIp::Host(host),
+            ..
+        } => host.clone(),
+        _ => return Some(url),
+    };
+    if bootstrap_clients.is_empty() {
+        warn!(
+            "{}: URL '{}' uses hostname '{}' but no IP-literal \
+            nameserver/default-nameserver is available for policy bootstrap; skipping",
+            key, url_str, host
+        );
+        return None;
+    }
+    let placeholder = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    Some(match url {
+        NameServerUrl::Udp { port, .. } => NameServerUrl::Udp {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+        },
+        NameServerUrl::Tcp { port, .. } => NameServerUrl::Tcp {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+        },
+        NameServerUrl::Tls { port, sni, .. } => NameServerUrl::Tls {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            sni,
+        },
+        NameServerUrl::Https {
+            port,
+            path,
+            sni,
+            h3,
+            ..
+        } => NameServerUrl::Https {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            path,
+            sni,
+            h3,
+        },
+        NameServerUrl::Quic { port, sni, .. } => NameServerUrl::Quic {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            sni,
+        },
+        other => other,
+    })
 }
 
 async fn resolve_policy_hostname_url(
@@ -738,12 +1688,25 @@ async fn resolve_policy_hostname_url(
             port,
             path,
             sni,
+            h3,
         } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
             .await
             .map(|ip| NameServerUrl::Https {
                 addr: HostOrIp::Ip(ip),
                 port,
                 path,
+                sni,
+                h3,
+            }),
+        NameServerUrl::Quic {
+            addr: HostOrIp::Host(host),
+            port,
+            sni,
+        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
+            .await
+            .map(|ip| NameServerUrl::Quic {
+                addr: HostOrIp::Ip(ip),
+                port,
                 sni,
             }),
         other => Some(other),
@@ -763,23 +1726,16 @@ async fn resolve_policy_host(
     // nameservers" verdict, not green-light a config that cannot start.
     if bootstrap_clients.is_empty() {
         warn!(
-            "nameserver-policy entry '{}': URL '{}' uses hostname '{}' but no IP-literal \
+            "{}: URL '{}' uses hostname '{}' but no IP-literal \
             nameserver/default-nameserver is available for policy bootstrap; skipping",
             key, url_str, host
         );
         return None;
     }
 
-    // Offline validation (`-t`) must not query the network (issue #716).
-    // Keep the entry structurally — an unreachable placeholder stands in
-    // for the bootstrap result so a valid policy doesn't error out on an
-    // isolated host; the resolver is never queried before `-t` exits.
-    if crate::is_offline_validate() {
-        // RFC 5737 TEST-NET-1 — strictly unroutable, unlike UNSPECIFIED
-        // which aliases to localhost on POSIX stacks.
-        return Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
-    }
-
+    // Offline validation never reaches this resolution path — the caller
+    // substitutes the TEST-NET-1 placeholder synchronously in
+    // `offline_policy_url` instead (offline `-t` performs no lookup).
     for client in bootstrap_clients {
         match tokio::time::timeout(Duration::from_secs(3), client.lookup_ip(host)).await {
             Ok(Ok((ips, _ttl))) => {
@@ -789,13 +1745,13 @@ async fn resolve_policy_host(
             }
             Ok(Err(e)) => {
                 warn!(
-                    "nameserver-policy entry '{}': bootstrap lookup for '{}' via '{}' failed: {}",
+                    "{}: bootstrap lookup for '{}' via '{}' failed: {}",
                     key, host, url_str, e
                 );
             }
             Err(_) => {
                 warn!(
-                    "nameserver-policy entry '{}': bootstrap lookup for '{}' timed out; \
+                    "{}: bootstrap lookup for '{}' timed out; \
                     trying next bootstrap nameserver",
                     key, host
                 );
@@ -803,7 +1759,7 @@ async fn resolve_policy_host(
         }
     }
     warn!(
-        "nameserver-policy entry '{}': URL '{}' hostname '{}' resolved to no addresses; skipping",
+        "{}: URL '{}' hostname '{}' resolved to no addresses; skipping",
         key, url_str, host
     );
     None
@@ -848,11 +1804,23 @@ fn build_fallback_filter(
 
     let mut domain: DomainTrie<()> = DomainTrie::new();
     for s in domain_strs {
-        let pattern = normalize_hosts_wildcard(s);
-        domain.insert(&pattern, ());
-        // DomainTrie's +. doesn't include the root — insert root explicitly.
-        if let Some(bare) = pattern.strip_prefix("+.") {
-            domain.insert(bare, ());
+        // Same dead-key shapes as `hosts:` — an empty label inserts but
+        // can never match a query name, and an all-dots/prefix-only body
+        // (`"."`, `"+."`) is refused by the insert below; surface both
+        // rather than swallow them (issue #822 shape).
+        check_domain_key("fallback-filter.domain", s, strict)?;
+        if !domain.insert(s, ()) {
+            // Unreachable for a config key today — every refused shape is
+            // `DomainKeyDefect::NotInsertable` and already surfaced by
+            // `check_domain_key` — kept as the insert's own verdict should
+            // the trie's refusal set ever grow past the predicate.
+            if strict {
+                return Err(anyhow::anyhow!(
+                    "fallback-filter.domain: '{s}' is not a valid domain pattern \
+                     (strict mode)"
+                ));
+            }
+            warn!("fallback-filter.domain: failed to insert '{s}' into trie");
         }
     }
 
@@ -894,8 +1862,31 @@ fn build_fallback_filter(
 /// Build the hosts trie from top-level mihomo-compatible `hosts:` entries.
 /// A single value may be an IP or domain alias; lists must contain only IPs.
 /// Malformed values and alias cycles are hard errors (Class A per ADR-0002).
+///
+/// Keys iterate in YAML document order. Two keys colliding on one (node, kind)
+/// slot — `x` vs `+.x` (Exact), `.x` vs `+.x` (Dot), or spelling variants that
+/// normalize together (insert-side trim + lowercase, e.g. `X.com` vs `x.com`,
+/// ` x.com ` vs `x.com`) — resolve to the document-last writer
+/// (`insert_overwrite`, mihomo `node.setData` parity). Collisions are per-slot:
+/// `+.x` writes Exact AND Dot, so `x` written *after* `+.x` wins only the Exact
+/// slot — `sub.x` still resolves through `+.x`'s Dot slot.
+///
+/// Known pre-existing validation divergences from mihomo, kept as-is: a key
+/// with a trailing dot (`x.com.`) is accepted and normalized onto the same
+/// live slot as `x.com` where mihomo's `ValidAndSplitDomain` rejects it;
+/// an empty mid-label (`a..b`) or an all-dots/prefix-only key (`"."`,
+/// `"+."`) is likewise accepted into a slot no query can reach — or no
+/// slot at all — where mihomo rejects it, but both are now surfaced as a
+/// warn in lenient mode and an error under `strict:` rather than sitting
+/// silently dead; whitespace-padded keys are trimmed and accepted where
+/// mihomo rejects; a mid-path `*` segment (`sub.*.x`) is stored as a
+/// literal label where mihomo treats it as a wildcard; an alias value
+/// trims only trailing dots where mihomo trims both ends (`.foo.com`
+/// differs); and mihomo seeds an implicit `localhost → 127.0.0.1` and
+/// accepts the `lan` magic value (interface addresses), neither of which
+/// exists here — `hosts: {x: lan}` is a hard error.
 fn build_hosts_trie(
-    hosts: Option<&HashMap<String, HostsValue>>,
+    hosts: Option<&RawHosts>,
     strict: bool,
 ) -> Result<DomainTrie<HostEntry>, anyhow::Error> {
     let mut trie: DomainTrie<HostEntry> = DomainTrie::new();
@@ -922,7 +1913,7 @@ fn build_hosts_trie(
                 Ok(ip) => HostEntry::Addresses(vec![ip]),
                 Err(_) => {
                     let alias = parse_host_alias(raw, host)?;
-                    aliases.push((normalize_hosts_wildcard(host.trim()), alias.clone()));
+                    aliases.push((host.trim().to_string(), alias.clone()));
                     HostEntry::Alias(alias.into())
                 }
             }
@@ -939,24 +1930,52 @@ fn build_hosts_trie(
             }
             HostEntry::Addresses(ips)
         };
-        // Rewrite *.foo → +.foo for DomainTrie wildcard semantics at parse time.
-        let entry = normalize_hosts_wildcard(host.trim());
-        if !trie.insert(&entry, host_entry.clone()) {
+        // Keys go in as written: `*.foo` is a single-label wildcard, `+.foo`
+        // covers the apex plus any-depth subdomains, a bare key is exact.
+        let key = host.trim();
+        // An empty label strands a node no query can reach (queries never
+        // carry one); an all-dots/prefix-only body is refused by the insert
+        // below — both surfaced, never silently dead (issue #822 shape).
+        check_domain_key("hosts", key, strict)?;
+        if !trie.insert_overwrite(key, host_entry) {
+            // As at `fallback-filter.domain`: unreachable for a config key
+            // today — `DomainKeyDefect::NotInsertable` covers every refused
+            // shape — kept as the insert's own verdict.
             if strict {
                 return Err(anyhow::anyhow!(
-                    "hosts: '{entry}' is not a valid domain pattern (strict mode)"
+                    "hosts: '{}' is not a valid domain pattern (strict mode)",
+                    host.trim()
                 ));
             }
             warn!("hosts: failed to insert '{}' into trie", host);
         }
-        // DomainTrie's +. semantics don't include the root domain itself — insert
-        // it explicitly so that "corp.internal" matches "+.corp.internal".
-        if let Some(bare) = entry.strip_prefix("+.") {
-            trie.insert(bare, host_entry);
-        }
     }
     reject_host_alias_cycles(&trie, &aliases)?;
     Ok(trie)
+}
+
+/// Surface a dead domain key on a `DomainTrie`-backed config surface:
+/// lenient mode warns naming the key, `strict:` hard-errors — the same
+/// warn/error split every domain-list consumer applies. The caller keeps
+/// the entry either way (observability only, never a semantics change).
+///
+/// The predicate lives in `meow_rules::domain_key` so the `rules:` parser
+/// and every trie surface share one dead-key definition; `match_engine`'s
+/// `indexable_pattern` is the same concept's third encoding.
+pub(crate) fn check_domain_key(field: &str, key: &str, strict: bool) -> Result<(), anyhow::Error> {
+    let Some(defect) = meow_rules::domain_key_defect(key) else {
+        return Ok(());
+    };
+    let why = match defect {
+        DomainKeyDefect::DeadLabel => "contains an empty label",
+        DomainKeyDefect::NotInsertable => "is not a valid domain pattern",
+    };
+    if strict {
+        Err(anyhow::anyhow!("{field}: '{key}' {why} (strict mode)"))
+    } else {
+        warn!("{field}: '{key}' {why}; it can never match");
+        Ok(())
+    }
 }
 
 fn parse_host_alias(value: &str, host: &str) -> Result<String, anyhow::Error> {
@@ -973,6 +1992,18 @@ fn parse_host_alias(value: &str, host: &str) -> Result<String, anyhow::Error> {
     Ok(alias)
 }
 
+/// Reject domain-alias cycles. `aliases` are the edges recorded at WRITE
+/// time, one per alias key — NOT per final trie slot: a later same-slot key
+/// can overwrite the alias with a non-alias entry, leaving a dead edge that
+/// still seeds `seen`. The walk can then report a cycle the final trie does
+/// not contain (e.g. `{dead: loop, loop: dead, +.dead: 10.0.0.1}` — `+.dead`
+/// reclaims `dead`'s Exact slot, so `loop → dead` resolves cleanly at
+/// runtime, yet the recorded `dead → loop` edge still closes the loop).
+/// That is a conservative over-rejection kept deliberately: a document that
+/// trips it always contains a cycle among the *written* alias edges, and
+/// mihomo rejects the same class — its unordered hosts map can keep the
+/// cycle live — so the user-visible outcome matches. No false negatives
+/// either: a live cycle is revisited no matter which edge seeds `seen`.
 fn reject_host_alias_cycles(
     trie: &DomainTrie<HostEntry>,
     aliases: &[(String, String)],
@@ -1058,18 +2089,105 @@ async fn parse_system_hosts() -> Vec<(String, Vec<IpAddr>)> {
     out.into_iter().collect()
 }
 
-/// Convert `*.example.com` → `+.example.com` for DomainTrie wildcard semantics.
-fn normalize_hosts_wildcard(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix("*.") {
-        format!("+.{rest}")
-    } else {
-        s.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dns.prefer-h3` adds the parameter only to `https://` entries, and an
+    /// entry that already decided keeps its own answer.
+    #[test]
+    fn prefer_h3_rewrite_rules() {
+        for (raw, expected) in [
+            (
+                "https://1.1.1.1/dns-query",
+                "https://1.1.1.1/dns-query?h3=prefer",
+            ),
+            (
+                "https://1.1.1.1/dns-query#cloudflare-dns.com",
+                "https://1.1.1.1/dns-query?h3=prefer#cloudflare-dns.com",
+            ),
+            (
+                "https://1.1.1.1/dns-query?proxy=JP",
+                "https://1.1.1.1/dns-query?proxy=JP&h3=prefer",
+            ),
+            // A per-entry decision is not overwritten.
+            (
+                "https://1.1.1.1/dns-query?h3=false",
+                "https://1.1.1.1/dns-query?h3=false",
+            ),
+            (
+                "https://1.1.1.1/dns-query?h3=true",
+                "https://1.1.1.1/dns-query?h3=true",
+            ),
+            // A DoH path with its own query string: another `?` would be a
+            // second parameter section, so the policy joins with `&`… the
+            // parse below keeps one section and the path intact.
+            (
+                "https://1.1.1.1/dns-query?x=1",
+                "https://1.1.1.1/dns-query?x=1?h3=prefer",
+            ),
+            // Everything that is not DoH is left alone.
+            ("tls://8.8.8.8#dns.google", "tls://8.8.8.8#dns.google"),
+            ("quic://dns.adguard.com", "quic://dns.adguard.com"),
+            ("223.5.5.5", "223.5.5.5"),
+        ] {
+            assert_eq!(prefer_h3_url(raw, true), expected, "{raw}");
+            // Off: verbatim.
+            assert_eq!(prefer_h3_url(raw, false), raw, "{raw} (off)");
+        }
+    }
+
+    /// The rewritten URL must parse back into the `Prefer` policy — the flag
+    /// has to survive the parse, not just the string.
+    #[test]
+    fn prefer_h3_rewrite_parses_as_prefer() {
+        let rewritten = prefer_h3_url("https://1.1.1.1/dns-query#cloudflare-dns.com", true);
+        let entry = meow_dns::NameServerEntry::parse(&rewritten).unwrap();
+        match entry.url {
+            meow_dns::NameServerUrl::Https { h3, sni, .. } => {
+                assert_eq!(h3, meow_dns::H3Policy::Prefer);
+                assert_eq!(sni, "cloudflare-dns.com");
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+    }
+
+    /// A DoH URL whose path carries a query string survives the rewrite: the
+    /// path stays intact and the policy lands on the entry.
+    #[test]
+    fn prefer_h3_rewrite_keeps_a_query_path() {
+        let rewritten = prefer_h3_url("https://1.1.1.1/dns-query?x=1", true);
+        match meow_dns::NameServerEntry::parse(&rewritten).unwrap().url {
+            meow_dns::NameServerUrl::Https { path, h3, .. } => {
+                assert_eq!(path, "/dns-query?x=1");
+                assert_eq!(h3, meow_dns::H3Policy::Prefer);
+            }
+            other => panic!("expected Https, got {other:?}"),
+        }
+    }
+
+    /// `prefer-h3` reaches `nameserver-policy` values too, which are still
+    /// strings when the policy map is built.
+    #[test]
+    fn prefer_h3_rewrites_policy_values() {
+        let mut map = crate::raw::RawNameserverPolicy::new();
+        map.insert(
+            "geosite:cn".to_string(),
+            crate::raw::RawNspValue::Many(vec![
+                "https://1.1.1.1/dns-query".to_string(),
+                "223.5.5.5".to_string(),
+            ]),
+        );
+        let rewritten = prefer_h3_policy_map(&map, true);
+        let value = rewritten.get("geosite:cn").unwrap();
+        assert_eq!(
+            value.as_urls(),
+            vec!["https://1.1.1.1/dns-query?h3=prefer", "223.5.5.5"]
+        );
+        // `false` returns the map unchanged.
+        assert_eq!(prefer_h3_policy_map(&map, false), map);
+    }
+    use crate::raw::HostsValue;
     use std::net::Ipv4Addr;
 
     fn one(s: &str) -> HostsValue {
@@ -1078,6 +2196,18 @@ mod tests {
     fn many(ss: &[&str]) -> HostsValue {
         HostsValue::Many(ss.iter().map(std::string::ToString::to_string).collect())
     }
+
+    /// Build a `RawNameserverPolicy` from `(key, value)` pairs in the given
+    /// document order — key order IS the lookup priority, so list them the
+    /// way a YAML document would declare them.
+    fn nsp_map(entries: &[(&str, crate::raw::RawNspValue)]) -> crate::raw::RawNameserverPolicy {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    use crate::test_support::WarnCapture;
 
     fn addresses(entry: &HostEntry) -> &[IpAddr] {
         match entry {
@@ -1094,7 +2224,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_server_nameserver_builds_dedicated_resolver() {
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n  proxy-server-nameserver:\n    - 223.5.5.5\n",
         )
         .unwrap();
@@ -1118,7 +2248,7 @@ mod tests {
     #[tokio::test]
     async fn no_proxy_server_nameserver_leaves_proxy_resolver_none() {
         let raw: RawConfig =
-            serde_yaml::from_str("dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n").unwrap();
+            serde_saphyr::from_str("dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n").unwrap();
         let cfg = parse_dns(
             &raw,
             None,
@@ -1134,10 +2264,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_nameserver_installs_direct_resolver() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n  direct-nameserver:\n    - 223.5.5.5\n  direct-nameserver-follow-policy: true\n  nameserver-policy:\n    '+.example.cn': 119.29.29.29\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let direct = cfg
+            .resolver
+            .direct_resolver()
+            .expect("direct-nameserver must install a direct resolver");
+        assert_eq!(direct.mode(), DnsMode::Normal);
+        assert!(direct.direct_resolver().is_none());
+    }
+
+    #[tokio::test]
+    async fn no_direct_nameserver_leaves_direct_resolver_none() {
+        let raw: RawConfig =
+            serde_saphyr::from_str("dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n").unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(cfg.resolver.direct_resolver().is_none());
+    }
+
+    /// `nameserver-policy-exclusive` reaches the built resolver: a matched
+    /// domain answers from its policy nameservers ahead of the
+    /// fallback-filter domain gate, and the flag defaults to off. Every
+    /// tier is an `rcode://` transport — no sockets — so the returned
+    /// rcode names the tier that answered.
+    #[tokio::test]
+    async fn nameserver_policy_exclusive_wires_through_parse_dns() {
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::{Name, RecordType};
+        for (yaml_flag, expected) in [
+            ("true", ResponseCode::NXDomain),
+            ("false", ResponseCode::Refused),
+        ] {
+            let raw: RawConfig = serde_saphyr::from_str(&format!(
+                "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  fallback:\n    - rcode://refused\n  fallback-filter:\n    geoip: false\n    domain:\n      - 'confined.test'\n  nameserver-policy-exclusive: {yaml_flag}\n  nameserver-policy:\n    'confined.test': rcode://name_error\n"
+            ))
+            .unwrap();
+            let cfg = parse_dns(
+                &raw,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+                &HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let name = Name::from_ascii("confined.test").unwrap();
+            let msg = cfg
+                .resolver
+                .forward_generic("confined.test", &name, RecordType::TXT)
+                .await
+                .expect("every tier is an rcode transport — one must answer");
+            assert_eq!(msg.metadata.response_code, expected, "flag {yaml_flag}");
+
+            // A domain the policy does not cover still reaches the main
+            // pool, flag or no flag.
+            let other = Name::from_ascii("other.test").unwrap();
+            let msg = cfg
+                .resolver
+                .forward_generic("other.test", &other, RecordType::TXT)
+                .await
+                .unwrap();
+            assert_eq!(
+                msg.metadata.response_code,
+                ResponseCode::NoError,
+                "flag {yaml_flag}"
+            );
+        }
+    }
+
+    /// `direct-nameserver-follow-policy` inherits `nameserver-policy-exclusive`:
+    /// the flag reaches the direct resolver's own policy copy, not just the
+    /// main resolver's. (The direct resolver runs no fallback filter, so the
+    /// flag itself is the observable wiring here.)
+    #[tokio::test]
+    async fn nameserver_policy_exclusive_reaches_direct_resolver() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  direct-nameserver:\n    - rcode://success\n  direct-nameserver-follow-policy: true\n  nameserver-policy-exclusive: true\n  nameserver-policy:\n    'confined.test': rcode://name_error\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cfg.resolver
+                .nameserver_policy()
+                .map(meow_dns::NameserverPolicy::is_exclusive),
+            Some(true),
+            "the main resolver's policy must carry the flag"
+        );
+        let direct = cfg
+            .resolver
+            .direct_resolver()
+            .expect("direct-nameserver must install a direct resolver");
+        assert_eq!(
+            direct
+                .nameserver_policy()
+                .map(meow_dns::NameserverPolicy::is_exclusive),
+            Some(true),
+            "the direct resolver's policy copy must inherit the flag"
+        );
+    }
+
+    #[tokio::test]
     async fn proxy_server_nameserver_ignored_when_dns_disabled() {
         // mihomo: ProxyServerHostResolver is nil whenever the DNS section is
         // off — proxy server hostnames fall back to the system resolver.
-        let raw: RawConfig = serde_yaml::from_str(
+        let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: false\n  proxy-server-nameserver:\n    - 223.5.5.5\n",
         )
         .unwrap();
@@ -1156,6 +2422,151 @@ mod tests {
         assert!(cfg.proxy_resolver.is_none());
     }
 
+    #[tokio::test]
+    async fn fakeip_range6_installs_both_families_and_reuses_each_pool() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "ipv6: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [rcode://refused]\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-range6: fdfe:dcba:9876::1/64\n",
+        ).unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let next = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(&cfg.resolver),
+        )
+        .await
+        .unwrap();
+        for cidr in ["198.18.0.1/16", "fdfe:dcba:9876::1/64"] {
+            let range = cidr.parse().unwrap();
+            let pool = cfg
+                .resolver
+                .fakeip_pool_over(range)
+                .expect("both address-family pools must be installed");
+            let ip = pool.lookup("dual.example");
+            assert_eq!(pool.look_back(ip).as_deref(), Some("dual.example"));
+            let carried = next.resolver.fakeip_pool_over(range).unwrap();
+            assert!(Arc::ptr_eq(&pool, &carried));
+            assert_eq!(carried.lookup("dual.example"), ip);
+        }
+    }
+
+    #[tokio::test]
+    async fn fakeip_range6_rejects_wrong_family_and_bad_cidr() {
+        for range in ["198.18.0.1/16", "not-a-cidr"] {
+            let raw: RawConfig = serde_saphyr::from_str(&format!(
+                "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [rcode://refused]\n  fake-ip-range6: {range}\n"
+            )).unwrap();
+            let result = parse_dns(
+                &raw,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+                &HashMap::new(),
+                None,
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "invalid fake-ip-range6 must not silently forward: {range}"
+            );
+        }
+    }
+
+    /// Dead `fake-ip-range6` config must say so: outside fake-ip mode the
+    /// key is ignored, and inside it with `ipv6` off the pool installs yet
+    /// AAAA queries never consult it. Same scoped sink as
+    /// `policy_resolver_sni_matching_proxy_name_warns`.
+    #[test]
+    fn fakeip_range6_dead_config_warns() {
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                for (yaml, expected_pool) in [
+                    // Not fake-ip mode: the key is ignored outright.
+                    (
+                        "dns:\n  enable: true\n  nameserver: [rcode://refused]\n  fake-ip-range6: fdfe:dcba:9876::/64\n",
+                        false,
+                    ),
+                    // fake-ip mode but `ipv6` unset: installs anyway — the
+                    // warn explains why it stays unreachable.
+                    (
+                        "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [rcode://refused]\n  fake-ip-range6: fdfe:dcba:9876::/64\n",
+                        true,
+                    ),
+                ] {
+                    let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+                    let cfg = parse_dns(
+                        &raw,
+                        None,
+                        None,
+                        &HashMap::new(),
+                        None,
+                        &HashMap::new(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        cfg.resolver.fake_ip_v6_net().is_some(),
+                        expected_pool,
+                        "{yaml}"
+                    );
+                }
+            });
+        });
+
+        let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(
+            captured.contains("fake-ip-range6 is set but enhanced-mode is not 'fake-ip'"),
+            "non-fake-ip mode must warn the key is ignored; got: {captured}"
+        );
+        assert!(
+            captured.contains("fake-ip-range6 is set but 'ipv6' is disabled"),
+            "ipv6-off fake-ip mode must warn the pool is dead; got: {captured}"
+        );
+    }
+
     /// Issue #514 review follow-up: a config reload that rebuilds the
     /// resolver (e.g. a nameserver change) must carry the live fake-IP
     /// pool over when the range and store identity are unchanged —
@@ -1167,7 +2578,7 @@ mod tests {
         let yaml = |ns: &str| {
             format!("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - {ns}\n")
         };
-        let raw: RawConfig = serde_yaml::from_str(&yaml("1.1.1.1")).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(&yaml("1.1.1.1")).unwrap();
         let cfg = parse_dns(
             &raw,
             None,
@@ -1186,7 +2597,7 @@ mod tests {
 
         // Reload with a different nameserver: same fake-ip range → the
         // same pool object is reused.
-        let raw2: RawConfig = serde_yaml::from_str(&yaml("8.8.8.8")).unwrap();
+        let raw2: RawConfig = serde_saphyr::from_str(&yaml("8.8.8.8")).unwrap();
         let cfg2 = parse_dns(
             &raw2,
             None,
@@ -1219,7 +2630,7 @@ mod tests {
                 "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: {range}\n  nameserver:\n    - 1.1.1.1\n"
             )
         };
-        let raw: RawConfig = serde_yaml::from_str(&yaml("198.18.0.1/16")).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.1/16")).unwrap();
         let cfg = parse_dns(
             &raw,
             None,
@@ -1237,7 +2648,7 @@ mod tests {
             .unwrap();
         let ip = old_pool.lookup("a.example");
 
-        let raw2: RawConfig = serde_yaml::from_str(&yaml("198.19.0.1/16")).unwrap();
+        let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.19.0.1/16")).unwrap();
         let cfg2 = parse_dns(
             &raw2,
             None,
@@ -1256,6 +2667,62 @@ mod tests {
         assert!(new_pool.look_back(ip).is_none());
     }
 
+    /// `profile.store-fake-ip: true` under `-t` must not open the
+    /// `FileStore` — its `open_async` touches the cache dir and spawns a
+    /// debounce flush task, both forbidden on a validation run
+    /// (issue #974). The flag is a one-way process-global, so the
+    /// assertion runs in a child process (same pattern as
+    /// `MEOW_OFFLINE_VALIDATE_CHILD`).
+    #[test]
+    fn offline_validate_store_fake_ip_stays_memory() {
+        const CHILD: &str = "MEOW_OFFLINE_FAKEIP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            crate::set_offline_validate(true);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let raw: RawConfig = serde_saphyr::from_str(
+                    "profile:\n  store-fake-ip: true\ndns:\n  enable: true\n  \
+                     enhanced-mode: fake-ip\n  nameserver:\n    - 1.1.1.1\n",
+                )
+                .unwrap();
+                let cfg = parse_dns(
+                    &raw,
+                    None,
+                    Some(dir.path()),
+                    &HashMap::new(),
+                    None,
+                    &HashMap::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+                let pool = cfg
+                    .resolver
+                    .fakeip_pool_over("198.18.0.0/16".parse().unwrap())
+                    .expect("fake-ip mode installs the v4 pool");
+                assert!(
+                    !pool.is_persistent(),
+                    "an offline validate must not bind a FileStore"
+                );
+                assert!(
+                    !dir.path().join("fakeip-v4.json").exists(),
+                    "no store file may be created under -t"
+                );
+            });
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "dns_parser::tests::offline_validate_store_fake_ip_stays_memory",
+                "--exact",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("spawn the -t arm child");
+        assert!(status.success(), "child offline arm failed: {status:?}");
+    }
+
     /// `store-fake-ip: true` across a reload: the persistent pool is
     /// carried over too — reuse keeps ONE `FileStore` (and its flush task)
     /// on the backing file instead of running a second writer over it.
@@ -1269,7 +2736,7 @@ mod tests {
             )
         };
         let range: ipnet::IpNet = "198.18.0.1/16".parse().unwrap();
-        let raw: RawConfig = serde_yaml::from_str(&yaml("1.1.1.1", "true")).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(&yaml("1.1.1.1", "true")).unwrap();
         let cfg = parse_dns(
             &raw,
             None,
@@ -1287,7 +2754,7 @@ mod tests {
 
         // persist → persist: same pool object — no second FileStore
         // opened on fakeip-v4.json.
-        let raw2: RawConfig = serde_yaml::from_str(&yaml("8.8.8.8", "true")).unwrap();
+        let raw2: RawConfig = serde_saphyr::from_str(&yaml("8.8.8.8", "true")).unwrap();
         let cfg2 = parse_dns(
             &raw2,
             None,
@@ -1305,7 +2772,7 @@ mod tests {
 
         // persist → memory: the flag flipped, so the pool must not be
         // reused.
-        let raw3: RawConfig = serde_yaml::from_str(&yaml("8.8.8.8", "false")).unwrap();
+        let raw3: RawConfig = serde_saphyr::from_str(&yaml("8.8.8.8", "false")).unwrap();
         let cfg3 = parse_dns(
             &raw3,
             None,
@@ -1336,7 +2803,7 @@ mod tests {
                 "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: {range}\n  nameserver:\n    - 1.1.1.1\n"
             )
         };
-        let raw: RawConfig = serde_yaml::from_str(&yaml("198.18.0.1/16")).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.1/16")).unwrap();
         let cfg = parse_dns(
             &raw,
             None,
@@ -1355,7 +2822,7 @@ mod tests {
         let ip = pool_v4.lookup("a.example");
 
         // Same network+prefix, different spelling → same pool object.
-        let raw2: RawConfig = serde_yaml::from_str(&yaml("198.18.0.0/16")).unwrap();
+        let raw2: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.0/16")).unwrap();
         let cfg2 = parse_dns(
             &raw2,
             None,
@@ -1376,7 +2843,7 @@ mod tests {
         ));
 
         // Same network base, different prefix length → fresh pool.
-        let raw3: RawConfig = serde_yaml::from_str(&yaml("198.18.0.0/15")).unwrap();
+        let raw3: RawConfig = serde_saphyr::from_str(&yaml("198.18.0.0/15")).unwrap();
         let cfg3 = parse_dns(
             &raw3,
             None,
@@ -1397,7 +2864,7 @@ mod tests {
 
         // Family switch v4 → v6: the new resolver's v6 pool is fresh and
         // no v4 pool is installed on it (the old resolver keeps its own).
-        let raw4: RawConfig = serde_yaml::from_str(&yaml("fc00::/64")).unwrap();
+        let raw4: RawConfig = serde_saphyr::from_str(&yaml("fc00::/64")).unwrap();
         let cfg4 = parse_dns(
             &raw4,
             None,
@@ -1430,7 +2897,7 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n";
         let range: ipnet::IpNet = "198.18.0.1/16".parse().unwrap();
-        let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
 
         let cfg = parse_dns(
             &raw,
@@ -1487,7 +2954,7 @@ mod tests {
         .unwrap();
         let yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  store-fake-ip: true\n  nameserver:\n    - 1.1.1.1\n";
         let range: ipnet::IpNet = "198.18.0.1/16".parse().unwrap();
-        let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
 
         let cfg = parse_dns(
             &raw,
@@ -1524,7 +2991,7 @@ mod tests {
 
     #[test]
     fn build_hosts_trie_single_ip() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("example.com".to_string(), one("1.2.3.4"));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
         let v = trie.search("example.com").expect("must hit");
@@ -1533,7 +3000,7 @@ mod tests {
 
     #[test]
     fn build_hosts_trie_many_ips() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("dual.test".to_string(), many(&["1.1.1.1", "::1"]));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
         let v = trie.search("dual.test").expect("must hit");
@@ -1542,7 +3009,7 @@ mod tests {
 
     #[test]
     fn build_hosts_trie_domain_alias() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("node.example".to_string(), one("origin.example"));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
         assert_eq!(
@@ -1553,7 +3020,7 @@ mod tests {
 
     #[test]
     fn build_hosts_trie_rejects_alias_cycle() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("a.example".to_string(), one("b.example"));
         map.insert("b.example".to_string(), one("a.example"));
         let err = build_hosts_trie(Some(&map), false)
@@ -1562,9 +3029,33 @@ mod tests {
         assert!(err.to_string().contains("alias cycle"));
     }
 
+    /// The dead-key classification matrix itself lives with the predicate
+    /// in `meow_rules::domain_key`'s tests; this pins that `hosts:` drives
+    /// it through `check_domain_key` — lenient warns and still loads the
+    /// dead entry, strict hard-errors.
+    #[test]
+    fn build_hosts_trie_empty_label_key_warns_lenient_errors_strict() {
+        let mut map = RawHosts::new();
+        map.insert("a..b".to_string(), one("1.2.3.4"));
+        // Lenient: warns, still inserts the (unreachable) node — no query
+        // may ever see it, and `a.b` in particular must not leak to it.
+        let cap = WarnCapture::start();
+        let trie = build_hosts_trie(Some(&map), false).unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("a..b") && warns.contains("empty label"),
+            "the dead key must be surfaced, got: {warns}"
+        );
+        assert!(trie.search("a.b").is_none(), "a..b must not leak to a.b");
+        let err = build_hosts_trie(Some(&map), true)
+            .err()
+            .expect("strict must hard-error on an empty label");
+        assert!(err.to_string().contains("empty label"));
+    }
+
     #[test]
     fn build_hosts_trie_rejects_domain_in_multi_value_list() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert(
             "bad.example".to_string(),
             many(&["192.0.2.1", "origin.example"]),
@@ -1579,7 +3070,7 @@ mod tests {
     // Upstream: silently skips malformed IPs. NOT silent skip — Class A per ADR-0002.
     #[test]
     fn build_hosts_trie_malformed_ip_hard_error() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("bad.test".to_string(), one("not-an-ip"));
         let result = build_hosts_trie(Some(&map), false);
         let err = result
@@ -1594,27 +3085,32 @@ mod tests {
 
     #[test]
     fn build_hosts_trie_wildcard_and_bare() {
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("+.corp.example".to_string(), one("10.0.0.1"));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
         assert!(trie.search("host.corp.example").is_some());
         assert!(trie.search("corp.example").is_some());
     }
 
-    // *.foo is rewritten to +.foo at parse time.
-    // Upstream: uses plain glob. NOT glob — we use +. semantics (consistent with nameserver-policy).
+    // `*.foo` is a single-label wildcard (upstream mihomo `*` consumes exactly
+    // one label): matches one subdomain label, neither the root nor deeper
+    // subdomains.
     #[test]
-    fn build_hosts_trie_star_wildcard_rewritten() {
-        let mut map = HashMap::new();
+    fn build_hosts_trie_star_wildcard_single_label() {
+        let mut map = RawHosts::new();
         map.insert("*.corp.internal".to_string(), one("10.0.0.50"));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
         assert!(
             trie.search("foo.corp.internal").is_some(),
-            "subdomain of *.corp.internal must match"
+            "single-label subdomain of *.corp.internal must match"
         );
         assert!(
-            trie.search("corp.internal").is_some(),
-            "root of *.corp.internal must match (+. includes root)"
+            trie.search("corp.internal").is_none(),
+            "root must not match *.corp.internal"
+        );
+        assert!(
+            trie.search("a.b.corp.internal").is_none(),
+            "deep subdomain must not match *.corp.internal"
         );
     }
 
@@ -1624,7 +3120,7 @@ mod tests {
     fn build_hosts_trie_exact_overrides_wildcard() {
         let exact_ip = "10.0.0.53";
         let wild_ip = "10.0.0.50";
-        let mut map = HashMap::new();
+        let mut map = RawHosts::new();
         map.insert("*.corp.internal".to_string(), one(wild_ip));
         map.insert("dns.corp.internal".to_string(), one(exact_ip));
         let trie = build_hosts_trie(Some(&map), false).unwrap();
@@ -1637,13 +3133,267 @@ mod tests {
         );
     }
 
-    // C4: quic:// in nameserver produces an error citing M1.E-6.
+    // ─── `hosts:` same-slot collisions: document-last wins ─────────────
+    //
+    // `x` and `+.x` share node `x`'s Exact slot; `.x` and `+.x` share its
+    // Dot slot; case/whitespace variants normalize onto the same slot at
+    // insert. The ordered carrier (`RawHosts`) makes the document-last
+    // writer the deterministic winner per slot (`insert_overwrite`,
+    // mihomo `node.setData` parity) — collisions are per-slot, NOT
+    // per-key.
+
+    /// `x` written after `+.x` wins only the Exact slot — `sub.x` still
+    /// resolves through `+.x`'s Dot slot. Reversed, `+.x` overwrites both.
     #[test]
-    fn parse_nameserver_urls_quic_errors() {
+    fn hosts_collision_bare_vs_plus_last_wins() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        let mut map = RawHosts::new();
+        map.insert("+.slot.test".to_string(), one("10.0.0.1"));
+        map.insert("slot.test".to_string(), one("10.0.0.2"));
+        let trie = build_hosts_trie(Some(&map), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("slot.test").expect("must hit")),
+            &[ip("10.0.0.2")],
+            "bare key written last must win the Exact slot"
+        );
+        assert_eq!(
+            addresses(trie.search("deep.slot.test").expect("must hit")),
+            &[ip("10.0.0.1")],
+            "the Dot slot keeps `+.`'s entry — collisions are per-slot"
+        );
+
+        let mut reversed = RawHosts::new();
+        reversed.insert("slot.test".to_string(), one("10.0.0.2"));
+        reversed.insert("+.slot.test".to_string(), one("10.0.0.1"));
+        let trie = build_hosts_trie(Some(&reversed), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("slot.test").expect("must hit")),
+            &[ip("10.0.0.1")]
+        );
+        assert_eq!(
+            addresses(trie.search("deep.slot.test").expect("must hit")),
+            &[ip("10.0.0.1")]
+        );
+    }
+
+    /// `.x` and `+.x` share the Dot slot only — `.x` written last leaves
+    /// `+.`'s Exact slot alone; reversed, `+.x` overwrites both slots.
+    #[test]
+    fn hosts_collision_dot_vs_plus_last_wins() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        let mut map = RawHosts::new();
+        map.insert("+.t.test".to_string(), one("10.0.0.1"));
+        map.insert(".t.test".to_string(), one("10.0.0.3"));
+        let trie = build_hosts_trie(Some(&map), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("x.t.test").expect("must hit")),
+            &[ip("10.0.0.3")],
+            "`.t.test` written last must win the Dot slot"
+        );
+        assert_eq!(
+            addresses(trie.search("t.test").expect("must hit")),
+            &[ip("10.0.0.1")],
+            "`.t.test` writes no Exact slot — `+.`'s apex entry survives"
+        );
+
+        let mut reversed = RawHosts::new();
+        reversed.insert(".t.test".to_string(), one("10.0.0.3"));
+        reversed.insert("+.t.test".to_string(), one("10.0.0.1"));
+        let trie = build_hosts_trie(Some(&reversed), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("x.t.test").expect("must hit")),
+            &[ip("10.0.0.1")]
+        );
+        assert_eq!(
+            addresses(trie.search("t.test").expect("must hit")),
+            &[ip("10.0.0.1")]
+        );
+    }
+
+    /// Case-folded spellings normalize onto one slot — the document-last
+    /// writer wins while the map keeps both distinct YAML keys.
+    #[test]
+    fn hosts_collision_casefold_last_wins() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        let mut map = RawHosts::new();
+        map.insert("Case.test".to_string(), one("10.0.0.1"));
+        map.insert("case.test".to_string(), one("10.0.0.2"));
+        assert_eq!(map.len(), 2, "distinct YAML keys both live in the map");
+        let trie = build_hosts_trie(Some(&map), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("CASE.test").expect("must hit")),
+            &[ip("10.0.0.2")]
+        );
+    }
+
+    /// Insert-side trim normalizes padded keys onto the same slot —
+    /// document-last wins. (Keys whose *interior* whitespace fails trie
+    /// validation keep the existing warn/strict path; not asserted here.)
+    #[test]
+    fn hosts_collision_whitespace_last_wins() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        let mut map = RawHosts::new();
+        map.insert(" pad.test".to_string(), one("10.0.0.1"));
+        map.insert("pad.test".to_string(), one("10.0.0.2"));
+        let trie = build_hosts_trie(Some(&map), false).unwrap();
+        assert_eq!(
+            addresses(trie.search("pad.test").expect("must hit")),
+            &[ip("10.0.0.2")]
+        );
+    }
+
+    /// Reparsing the same document must yield the same collision winners
+    /// every iteration — the ordered carrier makes iteration order
+    /// deterministic, where the old `HashMap` shuffled it per process.
+    #[test]
+    fn hosts_document_order_is_deterministic_across_reparses() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let doc = "hosts:\n  '+.rep.test': 10.0.0.1\n  rep.test: 10.0.0.2\n  '.rep2.test': 10.0.0.3\n  '+.rep2.test': 10.0.0.4\n  '*.wild.test': 10.0.0.5\n";
+        for i in 0..64 {
+            let raw: RawConfig = serde_saphyr::from_str(doc).unwrap();
+            let trie = build_hosts_trie(raw.hosts.as_ref(), false).unwrap();
+            assert_eq!(
+                addresses(trie.search("rep.test").expect("must hit")),
+                &[ip("10.0.0.2")],
+                "iteration {i}: bare key written after `+.` must win Exact"
+            );
+            assert_eq!(
+                addresses(trie.search("deep.rep.test").expect("must hit")),
+                &[ip("10.0.0.1")],
+                "iteration {i}: `+.`'s Dot slot must survive"
+            );
+            assert_eq!(
+                addresses(trie.search("rep2.test").expect("must hit")),
+                &[ip("10.0.0.4")],
+                "iteration {i}: `+.` written last must win Exact"
+            );
+            assert_eq!(
+                addresses(trie.search("deep.rep2.test").expect("must hit")),
+                &[ip("10.0.0.4")],
+                "iteration {i}: `+.` written last must win Dot"
+            );
+            assert_eq!(
+                addresses(trie.search("x.wild.test").expect("must hit")),
+                &[ip("10.0.0.5")],
+                "iteration {i}: non-colliding `*.` entry unaffected"
+            );
+        }
+    }
+
+    /// `insert_overwrite` keeps `insert`'s validation — `+.`/`.`/empty
+    /// keys return `false` identically, so lenient mode warn-skips and
+    /// strict mode hard-errors.
+    #[test]
+    fn hosts_invalid_pattern_still_warns_lenient_errors_strict() {
+        for bad_key in ["+.", ".", "   "] {
+            let mut map = RawHosts::new();
+            map.insert(bad_key.to_string(), one("10.0.0.1"));
+
+            let cap = WarnCapture::start();
+            let trie = build_hosts_trie(Some(&map), false)
+                .expect("lenient must warn-skip an invalid pattern");
+            let logs = cap.take();
+            assert!(
+                logs.contains("failed to insert"),
+                "lenient path must warn for '{bad_key}', got: {logs}"
+            );
+            drop(cap);
+            assert!(trie.search(bad_key).is_none());
+
+            let err = build_hosts_trie(Some(&map), true)
+                .err()
+                .expect("strict must reject an invalid pattern");
+            assert!(
+                err.to_string().contains("not a valid domain pattern"),
+                "strict error for '{bad_key}' must cite the pattern check: {err}"
+            );
+        }
+    }
+
+    /// `proxy-server-nameserver` rebuilds its hosts trie through the same
+    /// `build_hosts_trie` (`DomainTrie` is not `Clone`), so it must carry
+    /// identical collision semantics — document-last wins on both copies.
+    #[tokio::test]
+    async fn proxy_server_nameserver_hosts_trie_matches_main() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  use-system-hosts: false\n  nameserver:\n    - 1.1.1.1\n  proxy-server-nameserver:\n    - 8.8.8.8\nhosts:\n  '+.parity.test': 10.0.0.1\n  parity.test: 10.0.0.2\n  parity2.test: 10.0.0.3\n  '+.parity2.test': 10.0.0.4\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let proxy = cfg
+            .proxy_resolver
+            .as_ref()
+            .expect("proxy resolver must build");
+        for q in [
+            "parity.test",
+            "deep.parity.test",
+            "parity2.test",
+            "deep.parity2.test",
+        ] {
+            assert_eq!(
+                cfg.resolver.lookup_hosts_all(q),
+                proxy.lookup_hosts_all(q),
+                "main and proxy resolvers must agree on '{q}'"
+            );
+        }
+        // And the collision itself resolved document-last on both —
+        // `+.` written first keeps its Dot slot while the bare key takes
+        // Exact…
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("parity.test"),
+            Some(&vec![ip("10.0.0.2")])
+        );
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("deep.parity.test"),
+            Some(&vec![ip("10.0.0.1")])
+        );
+        // …and `+.` written *last* wins both slots (reversed direction).
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("parity2.test"),
+            Some(&vec![ip("10.0.0.4")])
+        );
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("deep.parity2.test"),
+            Some(&vec![ip("10.0.0.4")])
+        );
+    }
+
+    // C4: quic:// is accepted with the `dns-quic` feature and refused (naming
+    // the feature) without it — never a silent drop.
+    #[test]
+    fn parse_nameserver_urls_quic_requires_the_feature() {
         let result = parse_nameserver_urls(&["quic://dns.adguard.com".to_string()]);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("M1.E-6"), "error must cite M1.E-6, got: {msg}");
+        if cfg!(feature = "dns-quic") {
+            assert_eq!(
+                result.unwrap(),
+                vec![meow_dns::NameServerUrl::Quic {
+                    addr: meow_dns::HostOrIp::Host("dns.adguard.com".to_string()),
+                    port: 853,
+                    sni: "dns.adguard.com".to_string(),
+                }]
+            );
+        } else {
+            let msg = result.unwrap_err().to_string();
+            assert!(
+                msg.contains("quic-dns"),
+                "error must cite the feature, got: {msg}"
+            );
+        }
     }
 
     // C5: unknown scheme errors, not warns.
@@ -1661,19 +3411,70 @@ mod tests {
     #[tokio::test]
     async fn parse_nameserver_policy_geosite_prefix_without_db_skips() {
         use crate::raw::RawNspValue;
-        let mut map = HashMap::new();
-        map.insert(
-            "geosite:cn".to_string(),
+        let map = nsp_map(&[(
+            "geosite:cn",
             RawNspValue::One("rcode://success".to_string()),
-        );
-        let result =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), false).await;
+        )]);
+        let result = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await;
         assert!(result.is_ok(), "geosite: prefix must not hard-error");
         let pol = result.unwrap();
         assert!(
             pol.lookup("anything.cn").is_none(),
             "skipped geosite entry must not match"
         );
+    }
+
+    /// A domain key with an empty label (`a..b`) is an unreachable trie
+    /// node: lenient mode warns and keeps the (dead) arm, strict mode
+    /// hard-errors like it does for unsupported prefixed keys.
+    #[tokio::test]
+    async fn parse_nameserver_policy_empty_label_key_warns_lenient_errors_strict() {
+        use crate::raw::RawNspValue;
+        let map = nsp_map(&[("a..b", RawNspValue::One("rcode://success".to_string()))]);
+        let cap = WarnCapture::start();
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .expect("empty-label key must stay lenient");
+        let warns = cap.take();
+        assert!(
+            warns.contains("a..b") && warns.contains("empty label"),
+            "the dead key must be surfaced, got: {warns}"
+        );
+        assert!(
+            pol.lookup("a.b").is_none(),
+            "the dead node must not leak to a.b"
+        );
+        let result = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("strict must hard-error on an empty-label key")
+        };
+        assert!(err.to_string().contains("empty label"));
     }
 
     #[tokio::test]
@@ -1684,17 +3485,17 @@ mod tests {
         db.insert("private", "lan");
         let db = Arc::new(db);
 
-        let mut map = HashMap::new();
-        map.insert(
-            "geosite:cn,private".to_string(),
+        let map = nsp_map(&[(
+            "geosite:cn,private",
             RawNspValue::One("rcode://success".to_string()),
-        );
+        )]);
         let pol = build_nameserver_policy(
             &map,
             Some(&db),
             &[],
             &HashMap::new(),
             &HashMap::new(),
+            false,
             false,
         )
         .await
@@ -1709,14 +3510,21 @@ mod tests {
     #[tokio::test]
     async fn parse_nameserver_policy_all_invalid_urls_errors() {
         use crate::raw::RawNspValue;
-        let mut map = HashMap::new();
         // quic:// is explicitly rejected by the URL parser (QuicNotSupported error).
-        map.insert(
-            "corp.example".to_string(),
+        let map = nsp_map(&[(
+            "corp.example",
             RawNspValue::Many(vec!["quic://bad.example".to_string()]),
-        );
-        let result =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), false).await;
+        )]);
+        let result = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await;
         assert!(
             result.is_err(),
             "policy entry with no valid servers must be a hard error"
@@ -1727,17 +3535,116 @@ mod tests {
     #[tokio::test]
     async fn parse_nameserver_policy_wildcard_inserted() {
         use crate::raw::RawNspValue;
-        let mut map = HashMap::new();
-        map.insert(
-            "+.corp.internal".to_string(),
+        let map = nsp_map(&[(
+            "+.corp.internal",
             RawNspValue::One("192.168.1.53".to_string()),
-        );
-        let pol = build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), false)
-            .await
-            .unwrap();
+        )]);
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(pol.lookup("foo.corp.internal").is_some());
         assert!(pol.lookup("corp.internal").is_some());
         assert!(pol.lookup("other.example").is_none());
+    }
+
+    // `*.` policy keys are single-label wildcards (upstream DomainTrie
+    // parity): one subdomain label hits; the apex and deeper levels miss.
+    #[tokio::test]
+    async fn parse_nameserver_policy_star_key_single_label() {
+        use crate::raw::RawNspValue;
+        let map = nsp_map(&[(
+            "*.corp.internal",
+            RawNspValue::One("192.168.1.53".to_string()),
+        )]);
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            pol.lookup("foo.corp.internal").is_some(),
+            "single-label subdomain of *.corp.internal must hit"
+        );
+        assert!(
+            pol.lookup("corp.internal").is_none(),
+            "apex must not match *.corp.internal"
+        );
+        assert!(
+            pol.lookup("a.b.corp.internal").is_none(),
+            "deep subdomain must not match *.corp.internal"
+        );
+        // (Corner: a literal `lookup("*.corp.internal")` DOES hit — the `*`
+        // query label is consumed by the star slot like any label, matching
+        // upstream `Search`. Not asserted here; degenerate-key coverage is
+        // A3's table.)
+    }
+
+    // `.` policy keys are any-depth suffix wildcards excluding the apex.
+    #[tokio::test]
+    async fn parse_nameserver_policy_dot_key_any_depth_no_apex() {
+        use crate::raw::RawNspValue;
+        let map = nsp_map(&[(
+            ".corp.internal",
+            RawNspValue::One("192.168.1.53".to_string()),
+        )]);
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(pol.lookup("foo.corp.internal").is_some());
+        assert!(
+            pol.lookup("a.b.corp.internal").is_some(),
+            "deep subdomain must match .corp.internal"
+        );
+        assert!(
+            pol.lookup("corp.internal").is_none(),
+            "apex must not match .corp.internal"
+        );
+    }
+
+    // Bare policy keys stay exact-only alongside the newly wildcarded kinds.
+    #[tokio::test]
+    async fn parse_nameserver_policy_bare_key_stays_exact() {
+        use crate::raw::RawNspValue;
+        let map = nsp_map(&[(
+            "corp.internal",
+            RawNspValue::One("192.168.1.53".to_string()),
+        )]);
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(pol.lookup("corp.internal").is_some());
+        assert!(pol.lookup("a.corp.internal").is_none());
+        assert!(pol.lookup("a.b.corp.internal").is_none());
     }
 
     // Helper: build an inline rule-provider map from `(name, behavior, payload)`.
@@ -1759,6 +3666,7 @@ mod tests {
                     proxy: None,
                     header: None,
                     payload: Some(payload.clone()),
+                    extra: Default::default(),
                 },
             );
         }
@@ -1776,14 +3684,14 @@ mod tests {
             "domain",
             vec!["example.cn".to_string(), "+.cn".to_string()],
         )]);
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:cn".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:cn",
             RawNspValue::One("rcode://success".to_string()),
-        );
-        let pol = build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false)
-            .await
-            .unwrap();
+        )]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
         assert!(pol.lookup("example.cn").is_some());
         assert!(pol.lookup("foo.cn").is_some());
         assert!(pol.lookup("example.com").is_none());
@@ -1794,13 +3702,13 @@ mod tests {
     async fn parse_nameserver_policy_rule_set_missing_provider_errors() {
         use crate::raw::RawNspValue;
         let providers = HashMap::new();
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:missing".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:missing",
             RawNspValue::One("rcode://success".to_string()),
-        );
+        )]);
         let result =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false).await;
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await;
         assert!(result.is_err());
         let msg = result.err().unwrap().to_string();
         assert!(msg.contains("not found rule-set"), "msg was: {msg}");
@@ -1811,13 +3719,13 @@ mod tests {
     async fn parse_nameserver_policy_rule_set_ipcidr_behavior_errors() {
         use crate::raw::RawNspValue;
         let providers = inline_rule_providers(&[("ips", "ipcidr", vec!["10.0.0.0/8".to_string()])]);
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:ips".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:ips",
             RawNspValue::One("rcode://success".to_string()),
-        );
+        )]);
         let result =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false).await;
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await;
         assert!(result.is_err());
         let msg = result.err().unwrap().to_string();
         assert!(msg.contains("IpCidr"), "msg was: {msg}");
@@ -1832,14 +3740,14 @@ mod tests {
             "classical",
             vec!["DOMAIN-SUFFIX,google.com".to_string()],
         )]);
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:cls".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:cls",
             RawNspValue::One("rcode://success".to_string()),
-        );
-        let pol = build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false)
-            .await
-            .unwrap();
+        )]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
         assert!(pol.lookup("mail.google.com").is_some());
         assert!(pol.lookup("example.org").is_none());
     }
@@ -1852,14 +3760,14 @@ mod tests {
             ("a", "domain", vec!["a.example".to_string()]),
             ("b", "domain", vec!["b.example".to_string()]),
         ]);
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:a,b".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:a,b",
             RawNspValue::One("rcode://success".to_string()),
-        );
-        let pol = build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false)
-            .await
-            .unwrap();
+        )]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
         assert!(pol.lookup("a.example").is_some());
         assert!(pol.lookup("b.example").is_some());
         assert!(pol.lookup("c.example").is_none());
@@ -1870,15 +3778,337 @@ mod tests {
     async fn parse_nameserver_policy_rule_set_case_sensitive_provider_name() {
         use crate::raw::RawNspValue;
         let providers = inline_rule_providers(&[("CN", "domain", vec!["example.cn".to_string()])]);
-        let mut map = HashMap::new();
-        map.insert(
-            "rule-set:CN".to_string(),
+        let map = nsp_map(&[(
+            "rule-set:CN",
             RawNspValue::One("rcode://success".to_string()),
+        )]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
+        assert!(pol.lookup("example.cn").is_some());
+    }
+
+    // Document order IS the lookup priority: two `rule-set:` keys covering
+    // the same domain resolve to the FIRST key's entry. The len probe —
+    // p1 carries one URL, p2 two — identifies the winner, and building the
+    // same map twice must give the same answer (HashMap iteration order
+    // made this a per-startup coin toss before).
+    #[tokio::test]
+    async fn parse_nameserver_policy_rule_set_document_order_picks_winner() {
+        use crate::raw::RawNspValue;
+        let providers = inline_rule_providers(&[
+            ("p1", "domain", vec!["+.shared.example".to_string()]),
+            ("p2", "domain", vec!["+.shared.example".to_string()]),
+        ]);
+        let map = nsp_map(&[
+            (
+                "rule-set:p1",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+            (
+                "rule-set:p2",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+        ]);
+        for _ in 0..2 {
+            let pol =
+                build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                    .await
+                    .unwrap();
+            let hit = pol.lookup("x.shared.example").expect("must match");
+            assert_eq!(
+                hit.nameservers.len(),
+                1,
+                "rule-set:p1 is written first → its single-URL entry must win"
+            );
+        }
+
+        // Flipping the document order flips the winner — the reversal is
+        // the proof the order is consumed, not just incidentally stable.
+        let reversed = nsp_map(&[
+            (
+                "rule-set:p2",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+            (
+                "rule-set:p1",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+        ]);
+        let pol = build_nameserver_policy(
+            &reversed,
+            None,
+            &[],
+            &HashMap::new(),
+            &providers,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let hit = pol.lookup("x.shared.example").expect("must match");
+        assert_eq!(
+            hit.nameservers.len(),
+            2,
+            "rule-set:p2 written first → its two-URL entry must win"
         );
-        let pol = build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false)
+    }
+
+    // A `rule-set:` key written BEFORE a `+.` key shadows it — matcher
+    // arms rank by document order, not below domain keys (mihomo
+    // `makePolicy` arm-list parity). Loading that order warns; the
+    // reversed order is the override and stays quiet.
+    #[tokio::test]
+    async fn parse_nameserver_policy_rule_set_arm_shadows_later_domain_key() {
+        use crate::raw::RawNspValue;
+        let warns = WarnCapture::start();
+        let providers =
+            inline_rule_providers(&[("rs", "domain", vec!["+.shadow.example".to_string()])]);
+        let map = nsp_map(&[
+            (
+                "rule-set:rs",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+            (
+                "+.shadow.example",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+        ]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
+        let hit = pol.lookup("x.shadow.example").expect("must match");
+        assert_eq!(
+            hit.nameservers.len(),
+            1,
+            "the earlier rule-set arm must shadow the later domain key"
+        );
+        let logs = warns.take();
+        assert!(
+            logs.contains(
+                "'+.shadow.example' is written after 'rule-set:rs', which already matches \
+                 'shadow.example'"
+            ),
+            "a shadowed domain key must warn at load, got: {logs}"
+        );
+
+        // Same keys, reversed document order: the domain arm now wins.
+        let reversed = nsp_map(&[
+            (
+                "+.shadow.example",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+            (
+                "rule-set:rs",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+        ]);
+        let pol = build_nameserver_policy(
+            &reversed,
+            None,
+            &[],
+            &HashMap::new(),
+            &providers,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let hit = pol.lookup("x.shadow.example").expect("must match");
+        assert_eq!(
+            hit.nameservers.len(),
+            2,
+            "the earlier domain arm must win once order flips"
+        );
+        let logs = warns.take();
+        assert!(
+            !logs.contains("is written after"),
+            "a domain key above the matcher is an override, not a shadow: {logs}"
+        );
+
+        // Shadowed but routed to the same nameservers: nothing to warn about.
+        let same = nsp_map(&[
+            (
+                "rule-set:rs",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+            (
+                "+.shadow.example",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+        ]);
+        build_nameserver_policy(&same, None, &[], &HashMap::new(), &providers, false, false)
             .await
             .unwrap();
-        assert!(pol.lookup("example.cn").is_some());
+        let logs = warns.take();
+        assert!(
+            !logs.contains("is written after"),
+            "a shadow with the same nameservers routes identically: {logs}"
+        );
+    }
+
+    // A `geosite:` key skipped for want of a geosite DB still ends the
+    // open domain arm: the domain keys around it keep the precedence they
+    // have once the DB loads, instead of folding into one last-wins trie.
+    #[tokio::test]
+    async fn parse_nameserver_policy_skipped_geosite_key_still_splits_domain_arms() {
+        use crate::raw::RawNspValue;
+        let map = nsp_map(&[
+            ("x.example", RawNspValue::One("rcode://success".to_string())),
+            (
+                "geosite:cn",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+            (
+                "+.x.example",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+        ]);
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pol.lookup("x.example")
+                .expect("must match")
+                .nameservers
+                .len(),
+            1,
+            "the bare key above the skipped geosite key must keep the apex"
+        );
+        assert_eq!(
+            pol.lookup("a.x.example")
+                .expect("must match")
+                .nameservers
+                .len(),
+            2,
+            "the `+.` key below it still covers the subdomains"
+        );
+    }
+
+    // A comma-mixed key expands in place: `"+.a.example,rule-set:rs"`
+    // produces a domain pattern followed by a matcher — the matcher arm
+    // lands BEFORE the next key's domain arm and still shadows it.
+    #[tokio::test]
+    async fn parse_nameserver_policy_comma_mixed_key_expands_in_place() {
+        use crate::raw::RawNspValue;
+        let providers = inline_rule_providers(&[("rs", "domain", vec!["+.b.example".to_string()])]);
+        let map = nsp_map(&[
+            (
+                "+.a.example,rule-set:rs",
+                RawNspValue::One("rcode://success".to_string()),
+            ),
+            (
+                "+.b.example",
+                RawNspValue::Many(vec![
+                    "rcode://success".to_string(),
+                    "rcode://name_error".to_string(),
+                ]),
+            ),
+        ]);
+        let pol =
+            build_nameserver_policy(&map, None, &[], &HashMap::new(), &providers, false, false)
+                .await
+                .unwrap();
+        // `q.a.example` hits the first key's domain arm.
+        assert_eq!(pol.lookup("q.a.example").unwrap().nameservers.len(), 1);
+        // `q.b.example`: the Domains arm holding `+.a.example` misses, the
+        // matcher arm from the SAME key hits → the later `+.b.example`
+        // domain key (two URLs) is shadowed.
+        assert_eq!(
+            pol.lookup("q.b.example").unwrap().nameservers.len(),
+            1,
+            "the mixed key's matcher arm must shadow the later domain key"
+        );
+    }
+
+    // IndexMap-layer pin: a duplicate key folds to its first position
+    // with the LAST value — mihomo `OrderedMap.Set` semantics. This
+    // builds the `IndexMap` programmatically on purpose: every production
+    // ingest path uses `parse_raw_yaml`, whose parser rejects a literal
+    // duplicate key before the map exists — the fold below is only
+    // reachable from non-literal sources.
+    #[tokio::test]
+    async fn parse_nameserver_policy_duplicate_key_folds_last_value_wins() {
+        let mut map: crate::raw::RawNameserverPolicy = indexmap::IndexMap::new();
+        map.insert(
+            "+.dup.example".to_string(),
+            crate::raw::RawNspValue::One("rcode://success".to_string()),
+        );
+        map.insert(
+            "+.dup.example".to_string(),
+            crate::raw::RawNspValue::Many(vec![
+                "rcode://success".to_string(),
+                "rcode://name_error".to_string(),
+            ]),
+        );
+        assert_eq!(map.len(), 1, "the duplicate key must fold");
+        assert_eq!(
+            map.get("+.dup.example").unwrap().as_urls().len(),
+            2,
+            "the last value must win"
+        );
+        // The folded entry still builds a working policy.
+        let pol = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pol.lookup("x.dup.example").unwrap().nameservers.len(), 2);
+    }
+
+    // Save path: serializing a raw config writes the policy keys back in
+    // document order — the old `HashMap` wrote them in arbitrary order,
+    // permanently reshuffling the document on every save.
+    #[test]
+    fn nameserver_policy_key_order_survives_save_roundtrip() {
+        let raw: crate::raw::RawConfig = serde_saphyr::from_str(
+            "dns:\n  nameserver-policy:\n    '+.first.example': 1.1.1.1\n    'second.example': 2.2.2.2\n    'rule-set:x': 3.3.3.3\n",
+        )
+        .unwrap();
+        let yaml = serde_saphyr::to_string_with_options(&raw, crate::yaml_ser_options()).unwrap();
+        let i_first = yaml.find("+.first.example").unwrap();
+        let i_second = yaml.find("second.example").unwrap();
+        let i_third = yaml.find("rule-set:x").unwrap();
+        assert!(
+            i_first < i_second && i_second < i_third,
+            "keys must serialize in document order:\n{yaml}"
+        );
+        // A reparse of the saved document keeps the same order.
+        let raw2: crate::raw::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
+        let map2 = raw2.dns.unwrap().nameserver_policy.unwrap();
+        let keys: Vec<&String> = map2.keys().collect();
+        assert_eq!(keys, ["+.first.example", "second.example", "rule-set:x"]);
     }
 
     // Fallback-filter defaults when no raw config provided.
@@ -1899,6 +4129,7 @@ mod tests {
             geoip_code: None,
             ipcidr: Some(vec!["240.0.0.0/4".to_string()]),
             domain: None,
+            extra: Default::default(),
         };
         let ff = build_fallback_filter(Some(&raw), None, false).unwrap();
         let bogon: IpAddr = "240.1.2.3".parse().unwrap();
@@ -1917,6 +4148,7 @@ mod tests {
             geoip_code: None,
             ipcidr: None,
             domain: Some(vec!["+.google.cn".to_string()]),
+            extra: Default::default(),
         };
         let ff = build_fallback_filter(Some(&raw), None, false).unwrap();
         assert!(ff.domain_gated("www.google.cn"));
@@ -1924,12 +4156,134 @@ mod tests {
         assert!(!ff.domain_gated("www.google.com"));
     }
 
-    // normalize_hosts_wildcard converts *.foo → +.foo.
+    // Fallback-filter domain gate: `*.foo` is a single-label wildcard
+    // (upstream mihomo `*` consumes exactly one label) — one subdomain label
+    // hits, neither the root nor deeper subdomains.
     #[test]
-    fn normalize_wildcard_converts_star() {
-        assert_eq!(normalize_hosts_wildcard("*.example.com"), "+.example.com");
-        assert_eq!(normalize_hosts_wildcard("+.example.com"), "+.example.com");
-        assert_eq!(normalize_hosts_wildcard("example.com"), "example.com");
+    fn build_fallback_filter_domain_gate_star_single_label() {
+        use crate::raw::RawFallbackFilter;
+        let raw = RawFallbackFilter {
+            geoip: Some(false),
+            geoip_code: None,
+            ipcidr: None,
+            domain: Some(vec!["*.fb.test".to_string()]),
+            extra: Default::default(),
+        };
+        let ff = build_fallback_filter(Some(&raw), None, false).unwrap();
+        assert!(
+            ff.domain_gated("a.fb.test"),
+            "single-label subdomain of *.fb.test must match"
+        );
+        assert!(!ff.domain_gated("fb.test"), "root must not match *.fb.test");
+        assert!(
+            !ff.domain_gated("a.b.fb.test"),
+            "deep subdomain must not match *.fb.test"
+        );
+    }
+
+    // An empty-label `fallback-filter.domain` entry inserts a trie node no
+    // query name can ever match — the same dead-node shape as `hosts:`
+    // (issue #822). Lenient surfaces it; strict rejects it.
+    #[test]
+    fn build_fallback_filter_empty_label_domain_warns_lenient_errors_strict() {
+        use crate::raw::RawFallbackFilter;
+        let raw = RawFallbackFilter {
+            geoip: Some(false),
+            geoip_code: None,
+            ipcidr: None,
+            domain: Some(vec!["a..b".to_string(), "fine.example".to_string()]),
+            extra: Default::default(),
+        };
+        let cap = WarnCapture::start();
+        let ff = build_fallback_filter(Some(&raw), None, false).unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("a..b") && warns.contains("empty label"),
+            "the dead entry must be surfaced, got: {warns}"
+        );
+        assert!(
+            ff.domain_gated("fine.example"),
+            "the good entry must still gate"
+        );
+        assert!(!ff.domain_gated("a.b"), "a..b must not leak to a.b");
+        let err = build_fallback_filter(Some(&raw), None, true)
+            .err()
+            .expect("strict must hard-error on an empty label");
+        assert!(err.to_string().contains("empty label"));
+    }
+
+    /// An all-dots/prefix-only `fallback-filter.domain` entry is refused by
+    /// the trie outright (`DomainKeyDefect::NotInsertable`): it takes the
+    /// same lenient-warn / strict-error split as an empty label instead of
+    /// the old warn-only insert failure.
+    #[test]
+    fn build_fallback_filter_all_dots_domain_warns_lenient_errors_strict() {
+        use crate::raw::RawFallbackFilter;
+        for dead in [".", "..", "+.", "*."] {
+            let raw = RawFallbackFilter {
+                geoip: Some(false),
+                geoip_code: None,
+                ipcidr: None,
+                domain: Some(vec![dead.to_string()]),
+                extra: Default::default(),
+            };
+            let cap = WarnCapture::start();
+            build_fallback_filter(Some(&raw), None, false)
+                .unwrap_or_else(|_| panic!("{dead:?} must load in lenient mode"));
+            let warns = cap.take();
+            assert!(
+                warns.contains("not a valid domain pattern"),
+                "{dead:?}: the refused entry must be surfaced, got: {warns}"
+            );
+            let err = build_fallback_filter(Some(&raw), None, true)
+                .err()
+                .expect("strict must hard-error on a refused domain key");
+            assert!(
+                err.to_string().contains("not a valid domain pattern"),
+                "{dead:?}: {err}"
+            );
+        }
+    }
+
+    // Same dead-node observability for `dns.fake-ip-filter`: lenient warns,
+    // strict hard-errors — both through the `parse_dns` fake-IP path.
+    #[tokio::test]
+    async fn install_fakeip_empty_label_pattern_warns_lenient_errors_strict() {
+        let lenient_yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 1.1.1.1\n  fake-ip-filter:\n    - a..b\n    - fine.example\n";
+        let raw: RawConfig = serde_saphyr::from_str(lenient_yaml).unwrap();
+        let cap = WarnCapture::start();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("lenient fake-ip-filter dead label must still load");
+        let warns = cap.take();
+        assert!(
+            warns.contains("a..b") && warns.contains("empty label"),
+            "the dead entry must be surfaced, got: {warns}"
+        );
+
+        let strict_yaml = format!("strict: true\n{lenient_yaml}");
+        let raw: RawConfig = serde_saphyr::from_str(&strict_yaml).unwrap();
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict must hard-error on an empty label");
+        assert!(err.to_string().contains("empty label"), "got: {err}");
     }
 
     // --- nameserver-policy `#PROXY` fragments -----------------------------
@@ -2002,7 +4356,7 @@ mod tests {
             }),
         );
         let value = crate::raw::RawNspValue::One("tcp://8.8.8.8#Proxy".to_string());
-        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false)
+        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false, false)
             .await
             .expect("proxy-tagged policy entry builds");
         assert_eq!(resolvers.len(), 1);
@@ -2019,7 +4373,7 @@ mod tests {
             "tcp://8.8.8.8#NoSuchProxy".to_string(),
             "1.1.1.1#NoSuchProxy".to_string(),
         ]);
-        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false)
+        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false, false)
             .await
             .expect("unknown proxy name must not fail the policy build");
         assert_eq!(resolvers.len(), 2);
@@ -2031,7 +4385,8 @@ mod tests {
         // Strict: the same silent direct-dial downgrade is a hard error —
         // the upstream was proxied precisely because direct is untrusted
         // (issue #533 review).
-        let Err(err) = build_policy_resolvers("geosite:gfw", &value, &[], &registry, true).await
+        let Err(err) =
+            build_policy_resolvers("geosite:gfw", &value, &[], &registry, true, false).await
         else {
             panic!("strict must reject an unknown #proxy reference");
         };
@@ -2046,13 +4401,14 @@ mod tests {
             "bogus://8.8.8.8".to_string(),
             "1.1.1.1".to_string(),
         ]);
-        let resolvers = build_policy_resolvers("example.com", &value, &[], &registry, false)
+        let resolvers = build_policy_resolvers("example.com", &value, &[], &registry, false, false)
             .await
             .expect("lenient keeps the valid entries");
         assert_eq!(resolvers.len(), 1);
 
         // …but under strict the unparseable entry is a config defect.
-        let Err(err) = build_policy_resolvers("example.com", &value, &[], &registry, true).await
+        let Err(err) =
+            build_policy_resolvers("example.com", &value, &[], &registry, true, false).await
         else {
             panic!("strict must reject an invalid policy URL");
         };
@@ -2064,18 +4420,33 @@ mod tests {
     /// (issue #533 review).
     #[tokio::test]
     async fn strict_rejects_geosite_policy_without_db() {
-        let mut map = HashMap::new();
-        map.insert(
-            "geosite:gfw".to_string(),
+        let map = nsp_map(&[(
+            "geosite:gfw",
             crate::raw::RawNspValue::One("8.8.8.8".to_string()),
-        );
+        )]);
         // Lenient: warn + entry skipped.
-        build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), false)
-            .await
-            .expect("lenient drops geosite keys without a DB");
+        build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .expect("lenient drops geosite keys without a DB");
         // Strict: hard error naming the key.
-        let Err(err) =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), true).await
+        let Err(err) = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+        .await
         else {
             panic!("strict must reject geosite: policy with no DB");
         };
@@ -2086,20 +4457,81 @@ mod tests {
     /// (issue #533 review).
     #[tokio::test]
     async fn strict_rejects_unsupported_policy_prefix() {
-        let mut map = HashMap::new();
-        map.insert(
-            "geoip:cn".to_string(),
+        let map = nsp_map(&[(
+            "geoip:cn",
             crate::raw::RawNspValue::One("8.8.8.8".to_string()),
-        );
-        build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), false)
-            .await
-            .expect("lenient skips unknown prefixes");
-        let Err(err) =
-            build_nameserver_policy(&map, None, &[], &HashMap::new(), &HashMap::new(), true).await
+        )]);
+        build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            false,
+        )
+        .await
+        .expect("lenient skips unknown prefixes");
+        let Err(err) = build_nameserver_policy(
+            &map,
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+        .await
         else {
             panic!("strict must reject an unsupported policy prefix");
         };
         assert!(err.to_string().contains("geoip"), "unexpected: {err}");
+    }
+
+    /// With several defective keys strict reports the FIRST one in
+    /// document order — the `IndexMap` carrier makes the error
+    /// deterministic (the old HashMap carrier picked one at random).
+    /// Build the same two bad keys in both orders and assert the
+    /// reported key follows the document.
+    #[tokio::test]
+    async fn strict_policy_error_reports_first_defective_key_in_document_order() {
+        let v = || crate::raw::RawNspValue::One("8.8.8.8".to_string());
+
+        let Err(err) = build_nameserver_policy(
+            &nsp_map(&[("geoip:cn", v()), ("geosite:gfw", v())]),
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+        .await
+        else {
+            panic!("strict must reject the defective policy");
+        };
+        assert!(
+            err.to_string().contains("'geoip:cn'"),
+            "first documented defective key must error first: {err}"
+        );
+
+        let Err(err) = build_nameserver_policy(
+            &nsp_map(&[("geosite:gfw", v()), ("geoip:cn", v())]),
+            None,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+        .await
+        else {
+            panic!("strict must reject the defective policy");
+        };
+        assert!(
+            err.to_string().contains("'geosite:gfw'"),
+            "reversing the document must reverse the reported key: {err}"
+        );
     }
 
     /// `fallback-filter.ipcidr` with an unparseable CIDR and a `hosts:`
@@ -2119,7 +4551,7 @@ mod tests {
             "strict must reject an invalid fallback-filter CIDR"
         );
 
-        let mut hosts = HashMap::new();
+        let mut hosts = RawHosts::new();
         hosts.insert("empty.test".to_string(), HostsValue::Many(vec![]));
         build_hosts_trie(Some(&hosts), false).expect("lenient skips empty hosts entries");
         assert!(
@@ -2134,11 +4566,347 @@ mod tests {
         // parsing as before and never consult the registry.
         let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
         let value = crate::raw::RawNspValue::One("tls://8.8.4.4#dns.google".to_string());
-        let resolvers = build_policy_resolvers("example.com", &value, &[], &registry, false)
+        let resolvers = build_policy_resolvers("example.com", &value, &[], &registry, false, false)
             .await
             .expect("tls entry with SNI fragment builds");
         assert_eq!(resolvers.len(), 1);
         assert!(!resolvers[0].is_proxied());
+    }
+
+    // ─── `?proxy=` on encrypted policy entries (issue #67 phase 2) ─────
+
+    #[tokio::test]
+    async fn policy_resolver_attaches_registry_proxy_for_query_param() {
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            "Proxy".into(),
+            Arc::new(PolicyStubProxy {
+                health: meow_common::ProxyHealth::new(),
+                addr: String::new(),
+            }),
+        );
+        let value = crate::raw::RawNspValue::One("tls://8.8.4.4?proxy=Proxy".to_string());
+        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false, false)
+            .await
+            .expect("`?proxy=` policy entry builds");
+        assert_eq!(resolvers.len(), 1);
+        assert!(
+            resolvers[0].is_proxied(),
+            "`?proxy=` must wire the registry adapter like `#` does"
+        );
+    }
+
+    /// A `?proxy=` *hostname* entry skips policy bootstrap: the name goes
+    /// to the proxy for remote resolution, so an empty bootstrap-client
+    /// list must not drop it (it would have been skipped before — the
+    /// hostname resolution path could never produce an IP for it).
+    #[tokio::test]
+    async fn policy_resolver_query_proxy_hostname_skips_bootstrap() {
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            "Proxy".into(),
+            Arc::new(PolicyStubProxy {
+                health: meow_common::ProxyHealth::new(),
+                addr: String::new(),
+            }),
+        );
+        let value =
+            crate::raw::RawNspValue::One("tls://policy-stub.invalid?proxy=Proxy".to_string());
+        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false, false)
+            .await
+            .expect("proxied hostname policy entry builds with no bootstrap clients");
+        assert_eq!(resolvers.len(), 1);
+        assert!(resolvers[0].is_proxied());
+    }
+
+    /// An unknown `?proxy=` name degrades to a direct dial under the
+    /// lenient path and is a hard error under strict — identical to the
+    /// `#PROXY` contract.
+    #[tokio::test]
+    async fn policy_resolver_unknown_query_proxy_lenient_and_strict() {
+        let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        let value = crate::raw::RawNspValue::One("tls://8.8.4.4?proxy=NoSuchProxy".to_string());
+        let resolvers = build_policy_resolvers("geosite:gfw", &value, &[], &registry, false, false)
+            .await
+            .expect("lenient keeps the entry as a direct client");
+        assert_eq!(resolvers.len(), 1);
+        assert!(!resolvers[0].is_proxied());
+
+        let Err(err) =
+            build_policy_resolvers("geosite:gfw", &value, &[], &registry, true, false).await
+        else {
+            panic!("strict must reject an unknown ?proxy= reference");
+        };
+        assert!(err.to_string().contains("NoSuchProxy"), "unexpected: {err}");
+    }
+
+    /// r15 M3 regression: a nameserver-policy *hostname* entry tagged with
+    /// an **unknown** proxy must not trip the
+    /// `build_single_resolver_with_proxy` debug_assert (debug panic) nor
+    /// mint a dead `192.0.2.1` client (release zombie). The lenient path
+    /// resolves the hostname via bootstrap — exactly like an untagged
+    /// entry — and dials direct. `?proxy=` and `#PROXY` hit the same path:
+    /// `entry.proxy` is spelling-agnostic.
+    #[test]
+    fn policy_resolver_unknown_proxy_hostname_bootstraps_and_dials_direct() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+        // A bare-thread `warn!` on this callsite must not be able to
+        // cache `Interest::never` under the sink's scope — see the helper.
+        crate::test_support::install_global_discard_subscriber();
+        // Warn sink — same pattern as
+        // `policy_resolver_sni_matching_proxy_name_warns`: `with_default`
+        // is thread-local, so the future must be *driven* inside it.
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                // UDP bootstrap stub: `A` answers 203.0.113.9, `AAAA` gets
+                // an empty NOERROR (NODATA) — enough for `lookup_ip`.
+                let stub = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind dns stub");
+                let stub_addr = stub.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    while let Ok((len, peer)) = stub.recv_from(&mut buf).await {
+                        let Ok(req) = Message::from_bytes(&buf[..len]) else {
+                            continue;
+                        };
+                        let mut resp = Message::new(req.id, MessageType::Response, OpCode::Query);
+                        resp.metadata.response_code = ResponseCode::NoError;
+                        resp.metadata.recursion_available = true;
+                        for q in &req.queries {
+                            resp.add_query(q.clone());
+                            if q.query_type == RecordType::A {
+                                let name: Name = "policy-host.test.".parse().unwrap();
+                                resp.add_answer(Record::from_rdata(
+                                    name,
+                                    60,
+                                    RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+                                ));
+                            }
+                        }
+                        let _ = stub.send_to(&resp.to_bytes().unwrap(), peer).await;
+                    }
+                });
+                let bootstrap = vec![Arc::new(DnsClient::udp(stub_addr))];
+
+                for url in [
+                    "tls://policy-host.test?proxy=NoSuchProxy",
+                    "tcp://policy-host.test#NoSuchProxy",
+                ] {
+                    let value = crate::raw::RawNspValue::One(url.to_string());
+                    let clients = build_policy_resolvers(
+                        "geosite:gfw",
+                        &value,
+                        &bootstrap,
+                        &registry,
+                        false,
+                        false,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("'{url}' must build under lenient policy: {e}"));
+                    assert_eq!(clients.len(), 1, "{url}");
+                    assert!(
+                        !clients[0].is_proxied(),
+                        "{url}: an unknown tag must degrade to a direct client"
+                    );
+                    assert!(
+                        clients[0].upstream_label().contains("203.0.113.9"),
+                        "{url}: the hostname must be bootstrap-resolved, got label '{}'",
+                        clients[0].upstream_label()
+                    );
+                }
+            });
+        });
+
+        let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(
+            captured.contains("NoSuchProxy") && captured.contains("direct"),
+            "an unknown proxy must warn about the direct fallback; got: {captured}"
+        );
+    }
+
+    /// The migration aid: `#X` on an encrypted entry is SNI — when `X`
+    /// names a real proxy the config almost certainly meant `?proxy=X`.
+    /// Assert the warn fires (scoped capture, same pattern as
+    /// `duplicate_leaf_name_warns` in lib.rs). `with_default` is a
+    /// thread-local scope, so the future must be *driven* inside it —
+    /// `block_on` from a sync test, not `.await` on a tokio test.
+    #[test]
+    fn policy_resolver_sni_matching_proxy_name_warns() {
+        crate::test_support::install_global_discard_subscriber();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            "Proxy".into(),
+            Arc::new(PolicyStubProxy {
+                health: meow_common::ProxyHealth::new(),
+                addr: String::new(),
+            }),
+        );
+        let value = crate::raw::RawNspValue::One("tls://8.8.4.4#Proxy".to_string());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(build_policy_resolvers(
+                "geosite:gfw",
+                &value,
+                &[],
+                &registry,
+                false,
+                false,
+            ))
+            .expect("SNI-fragment entry builds (fragment is SNI, not a proxy tag)");
+        });
+
+        let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(
+            captured.contains("did you mean `?proxy=X`"),
+            "SNI matching a proxy name must warn; got: {captured}"
+        );
+    }
+
+    /// The same migration aid on the main path: `nameserver`,
+    /// `fallback`, and `proxy-server-nameserver` all flow through
+    /// `Resolver::new_with_bootstrap_with_proxies` (`parse_dns` call
+    /// sites), whose `#X`-is-SNI check warns when `X` names a configured
+    /// proxy. Drive a full `parse_dns` so both call sites are covered,
+    /// and assert the warn fires once per offending entry — three in
+    /// total. Same scoped-capture pattern as
+    /// `policy_resolver_sni_matching_proxy_name_warns`.
+    #[test]
+    fn main_path_sni_matching_proxy_name_warns() {
+        crate::test_support::install_global_discard_subscriber();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            "Proxy".into(),
+            Arc::new(PolicyStubProxy {
+                health: meow_common::ProxyHealth::new(),
+                addr: String::new(),
+            }),
+        );
+        // One `#Proxy`-SNI encrypted entry per field — every one must
+        // warn exactly once (`fallback-filter.geoip: false` only keeps
+        // an unrelated missing-MMDB warn out of the capture).
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver:\n    - tls://8.8.4.4#Proxy\n  fallback:\n    - https://8.8.4.4/dns-query#Proxy\n  fallback-filter:\n    geoip: false\n  proxy-server-nameserver:\n    - tls://1.1.1.1#Proxy\n",
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(parse_dns(
+                &raw,
+                None,
+                None,
+                &registry,
+                None,
+                &HashMap::new(),
+                None,
+            ))
+            .expect("`#X` SNI entries still build — the warn is advisory");
+        });
+
+        let captured = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert_eq!(
+            captured.matches("did you mean `?proxy=X`").count(),
+            3,
+            "nameserver + fallback + proxy-server-nameserver must each warn once; got: {captured}"
+        );
+    }
+
+    /// `?proxy=` on a `proxy-server-nameserver` entry flows through the
+    /// same circularity audit as `#PROXY`: tagging a hostname-node proxy
+    /// there is still circular and must warn.
+    #[test]
+    fn query_proxy_tag_on_hostname_node_is_circular() {
+        let entries = parse_nameserver_entries(&["tls://223.5.5.5?proxy=JP".to_string()]).unwrap();
+        let registry = stub_registry(&[("JP", "node.example:443")]);
+        assert_eq!(circular_proxy_tags(&entries, &registry).len(), 1);
     }
 
     // --- proxy-server-nameserver `#PROXY` circularity ---------------------
@@ -2202,5 +4970,849 @@ mod tests {
         // Unknown names are the bootstrap builder's error to raise, not ours.
         let registry = stub_registry(&[("JP", "node.example:443")]);
         assert!(circular_proxy_tags(&entries, &registry).is_empty());
+    }
+    /// mihomo parity: `respect-rules` cannot work without a bootstrap
+    /// resolver for proxy server hostnames — it is what keeps a rule-routed
+    /// DNS dial from re-entering itself.
+    #[tokio::test]
+    async fn respect_rules_requires_proxy_server_nameserver() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]\n",
+        )
+        .unwrap();
+        let Err(err) = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        else {
+            panic!("respect-rules without proxy-server-nameserver must fail the load");
+        };
+        assert!(err.to_string().contains("proxy-server-nameserver"), "{err}");
+    }
+
+    /// Every untagged `nameserver` / `fallback` upstream is bound to the
+    /// rule-routed sentinel; an explicit `?proxy=` keeps its own adapter, and
+    /// `proxy-server-nameserver` is never rule-routed (it is the bootstrap
+    /// path that would otherwise recurse).
+    #[tokio::test]
+    async fn respect_rules_tags_untagged_upstreams_and_leaves_bootstrap_alone() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: ['1.1.1.1', '8.8.8.8#Proxy']\n  \
+             fallback: [9.9.9.9]\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let registry = stub_registry(&[("Proxy", "node.example:443")]);
+        let cfg = parse_dns(&raw, None, None, &registry, None, &HashMap::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            cfg.respect_rules_cell.is_some(),
+            "the build must hand out a cell for the application to fill"
+        );
+        let main = cfg.resolver.main_nameservers();
+        assert_eq!(
+            main[0].proxy().map(|proxy| proxy.name()),
+            Some(meow_dns::RESPECT_RULES_PROXY),
+            "an untagged upstream must join the rule-routed set"
+        );
+        assert_eq!(
+            main[1].proxy().map(|proxy| proxy.name()),
+            Some("Proxy"),
+            "an explicit ?proxy= tag must win over respect-rules"
+        );
+        let proxy_resolver = cfg.proxy_resolver.expect("proxy resolver built");
+        assert!(
+            proxy_resolver
+                .main_nameservers()
+                .iter()
+                .all(|client| !client.is_proxied()),
+            "proxy-server-nameserver must never be rule-routed"
+        );
+    }
+
+    /// The sentinel lives in the same registry namespace as real proxy names,
+    /// so a user node spelled exactly like it would silently steal every
+    /// rule-routed upstream. Reject the config instead.
+    #[tokio::test]
+    async fn respect_rules_rejects_a_reserved_proxy_name() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let registry = stub_registry(&[(meow_dns::RESPECT_RULES_PROXY, "node.example:443")]);
+        let Err(err) = parse_dns(&raw, None, None, &registry, None, &HashMap::new(), None).await
+        else {
+            panic!("a proxy named like the sentinel must be rejected");
+        };
+        assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    /// Policy entries follow the main list: an untagged one is rule-routed,
+    /// and its hostname is still bootstrapped so rule matching sees an IP.
+    #[tokio::test]
+    async fn respect_rules_tags_untagged_policy_entries() {
+        let mut registry: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>> = HashMap::new();
+        registry.insert(
+            smol_str::SmolStr::new(meow_dns::RESPECT_RULES_PROXY),
+            Arc::new(meow_dns::RespectRulesProxy::new(
+                meow_dns::new_respect_rules_cell(),
+            )),
+        );
+        let value = crate::raw::RawNspValue::One("192.0.2.53".to_string());
+        let resolvers = build_policy_resolvers("corp.test", &value, &[], &registry, false, true)
+            .await
+            .unwrap();
+        assert_eq!(resolvers.len(), 1);
+        assert_eq!(
+            resolvers[0].proxy().map(|proxy| proxy.name()),
+            Some(meow_dns::RESPECT_RULES_PROXY)
+        );
+    }
+
+    /// The tagging rules themselves: an untagged IP upstream joins the
+    /// rule-routed set (for `fallback` too — the helper is called per list),
+    /// an explicit tag wins, and `rcode://` never dials so it is left alone.
+    #[tokio::test]
+    async fn apply_respect_rules_tags_ip_entries_and_keeps_explicit_tags() {
+        let entries = parse_nameserver_entries(&[
+            "9.9.9.9".to_string(),
+            "8.8.4.4#Proxy".to_string(),
+            "rcode://success".to_string(),
+        ])
+        .unwrap();
+        let out = apply_respect_rules(entries);
+        assert_eq!(out[0].proxy.as_deref(), Some(meow_dns::RESPECT_RULES_PROXY));
+        assert_eq!(out[1].proxy.as_deref(), Some("Proxy"));
+        assert!(matches!(out[2].url, NameServerUrl::RCode { .. }));
+        assert!(out[2].proxy.is_none());
+    }
+
+    /// A rule-routed hostname `quic://`/`h3=true` upstream is legal: the
+    /// respect-rules dialer resolves the host *locally* before the rule
+    /// scan, so the QUIC peer is known before the handshake — the shape
+    /// mihomo's `dns/doq.go` relies on. A build without `quic-dns` still
+    /// refuses the entry, but only with the capability message.
+    #[tokio::test]
+    async fn respect_rules_accepts_a_hostname_quic_upstream_at_load() {
+        // The fixture carries an IP-literal default-nameserver: without it
+        // the fail-closed bootstrap validation — not anything QUIC-specific —
+        // would have to reject the config, drowning the verdict under test.
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [223.5.5.5]\n  \
+             nameserver: ['quic://dns.example.test']\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let result = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        if cfg!(feature = "dns-quic") {
+            if let Err(err) = &result {
+                panic!("with quic-dns a rule-routed hostname QUIC upstream must load: {err}");
+            }
+        } else {
+            let Err(err) = result else {
+                panic!("without quic-dns the capability guard must refuse the build");
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains("quic-dns") && !message.contains("IP-literal"),
+                "only the capability guard may refuse a rule-routed hostname QUIC upstream: {message}"
+            );
+        }
+    }
+
+    /// The sentinel exemption is precise: the rule-routed entry is allowed
+    /// because its dialer resolves locally, while the same hostname carried
+    /// by an *explicit* tag — remote resolution, unknowable peer — stays
+    /// refused.
+    #[test]
+    fn tagging_runs_before_the_quic_hostname_check() {
+        let entry = NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
+        assert!(
+            reject_proxied_quic_hostname(&entry).is_ok(),
+            "untagged: allowed"
+        );
+        let tagged = apply_respect_rules(vec![entry]);
+        assert!(
+            reject_proxied_quic_hostname(&tagged[0]).is_ok(),
+            "the respect-rules sentinel resolves locally — allowed"
+        );
+        let mut explicitly_tagged =
+            NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
+        explicitly_tagged.proxy = Some("SOMEWHERE".into());
+        let err = reject_proxied_quic_hostname(&explicitly_tagged)
+            .expect_err("an explicitly tagged hostname H3 upstream must be rejected");
+        assert!(err.to_string().contains("IP-literal"), "{err}");
+    }
+
+    /// A hostname upstream needs no build-time bootstrap any more: it stays a
+    /// name (`proxy_target`) and is resolved per dial, so a config that used
+    /// to fail on an unresolvable name now loads — the dial decides.
+    #[tokio::test]
+    async fn respect_rules_keeps_a_hostname_upstream_as_a_name() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [223.5.5.5]\n  \
+             nameserver: ['tls://dns.example.test']\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("a hostname upstream must load without a build-time lookup");
+        let main = cfg.resolver.main_nameservers();
+        assert_eq!(
+            main[0].proxy().map(|proxy| proxy.name()),
+            Some(meow_dns::RESPECT_RULES_PROXY)
+        );
+    }
+
+    /// A bootstrap nameserver tagged with the sentinel would be pulled into
+    /// the rule engine — the recursion the key must not have.
+    #[tokio::test]
+    async fn respect_rules_rejects_a_reserved_nameserver_tag() {
+        let raw: RawConfig = serde_saphyr::from_str(&format!(
+            "dns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: ['223.5.5.5#{}']\n",
+            meow_dns::RESPECT_RULES_PROXY
+        ))
+        .unwrap();
+        let Err(err) = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        else {
+            panic!("a nameserver tag naming the sentinel must be rejected");
+        };
+        assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    /// mihomo parity: a rule-routed policy upstream keeps its hostname —
+    /// the rule-routed dialer bootstraps it per dial, so an unresolvable-at-
+    /// startup name must still produce the policy entry (before the fix the
+    /// parse-time bootstrap dropped it). The same parse builds the
+    /// default-nameserver bootstrap resolver the dialer resolves through.
+    #[tokio::test]
+    async fn respect_rules_policy_hostname_entry_is_retained() {
+        let cfg = node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+  default-nameserver: [rcode://success]
+  nameserver-policy:
+    '+.bogus.test': udp://nonexistent.invalid
+",
+        )
+        .await;
+        let policy = cfg
+            .resolver
+            .nameserver_policy()
+            .expect("the policy survives an unresolvable-at-startup hostname");
+        assert!(
+            policy.lookup("x.bogus.test").is_some(),
+            "the rule-routed hostname entry must be retained, not bootstrapped away"
+        );
+        assert!(
+            cfg.respect_rules_bootstrap.is_some(),
+            "default-nameserver builds the rule-routed bootstrap resolver"
+        );
+    }
+
+    /// No default-nameserver → nothing to bootstrap a rule-routed hostname
+    /// upstream through at dial time, and a dial-time system fallback could
+    /// re-enter meow's own listener — so the load rejects the config at
+    /// parse time rather than letting the dial fail loudly per exchange.
+    #[tokio::test]
+    async fn respect_rules_hostname_upstream_without_default_nameserver_fails_closed() {
+        // mihomo hard-requires default-nameserver for any dns.enable, so
+        // failing the load is parity, not strictness.
+        let err = node_policy_config_err(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: ['udp://dns.example.test:53']
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await
+        .expect("hostname upstream without default-nameserver must fail validation");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("default-nameserver") && msg.contains("dns.example.test"),
+            "the error must name the required key and the offending entry: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respect_rules_policy_hostname_without_default_nameserver_fails_closed() {
+        let err = node_policy_config_err(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [rcode://success]
+  nameserver-policy:
+    '+.internal.example': 'udp://policy.example.test:53'
+",
+        )
+        .await
+        .expect("policy hostname upstream without default-nameserver must fail validation");
+        assert!(format!("{err}").contains("default-nameserver"));
+    }
+
+    #[tokio::test]
+    async fn respect_rules_without_default_nameserver_passes_for_ip_literals_and_tagged() {
+        // Negative cases: IP-literal-only upstreams need no bootstrap, and
+        // an explicitly tagged hostname resolves remotely through its proxy
+        // — both must stay valid without a default-nameserver.
+        node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [1.1.1.1, 'udp://8.8.8.8:53']
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: ['udp://dns.example.test:53#Proxy']\n  \
+             proxy-server-nameserver: [rcode://success]\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("an explicitly tagged hostname upstream resolves remotely and needs no bootstrap");
+        assert!(cfg.respect_rules_bootstrap.is_none());
+    }
+
+    #[tokio::test]
+    async fn respect_rules_with_default_nameserver_builds_the_bootstrap() {
+        let cfg = node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  default-nameserver: [1.1.1.1]
+  nameserver: ['udp://dns.example.test:53']
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        assert!(cfg.respect_rules_bootstrap.is_some());
+    }
+
+    /// An unknown `#tag` on a lenient policy entry is degraded to `None` by
+    /// the builder — the entry joins the rule-routed set and keeps its
+    /// hostname, so it needs the bootstrap exactly like an untagged entry.
+    /// The validation scan must mirror that: before the fix it exempted the
+    /// entry because the raw parse carries `proxy.is_some()`.
+    #[tokio::test]
+    async fn respect_rules_policy_unknown_tag_does_not_exempt_bootstrap_scan() {
+        let yaml = "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#NoSuchProxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        // `Proxy` exists but `NoSuchProxy` does not: the lenient builder
+        // degrades the unknown tag, the entry is effectively untagged.
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("a hostname policy entry whose tag does not resolve must fail validation");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("default-nameserver") && msg.contains("policy.example.test"),
+            "the error must name the key and the offending host: {msg}"
+        );
+
+        // Discriminating negative: the same shape with a tag that DOES
+        // resolve stays exempt — the hostname resolves remotely.
+        let yaml_known = "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#Proxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml_known).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("a hostname policy entry with a resolvable tag resolves remotely and stays valid");
+
+        // Strict behavior unchanged: the unknown tag is still a hard error
+        // in the builder when a default-nameserver satisfies the scan.
+        let yaml_strict = "strict: true\ndns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [1.1.1.1]\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#NoSuchProxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml_strict).unwrap();
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict mode still hard-errors on the unknown tag");
+        assert!(
+            format!("{err}").contains("unknown proxy"),
+            "strict failure must be the unknown-tag error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respect_rules_bootstrap_is_built_dual_stack_even_when_ipv6_off() {
+        // The bootstrap resolver only serves DNS-infrastructure upstream
+        // bootstrap, where the repo invariant is dual-stack regardless of
+        // the user `ipv6` preference — a hostname upstream with only AAAA
+        // records must stay dialable. Construction-level coverage: the
+        // resolver builds with `ipv6: false` present — and, discriminately,
+        // reports dual-stack enabled afterwards (before the fix it inherited
+        // the user preference and reported false).
+        let cfg = node_policy_config(
+            "ipv6: false
+dns:
+  enable: true
+  respect-rules: true
+  default-nameserver: [1.1.1.1]
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        let bootstrap = cfg
+            .respect_rules_bootstrap
+            .expect("the bootstrap resolver must be built");
+        assert!(
+            bootstrap.ipv6_enabled(),
+            "bootstrap of DNS infrastructure must stay dual-stack even with ipv6: false"
+        );
+    }
+
+    async fn node_policy_config_err(yaml: &str) -> Option<anyhow::Error> {
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+    }
+
+    async fn node_policy_config(yaml: &str) -> DnsConfig {
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn node_policy_is_separate_and_preserves_exclusive_flag() {
+        use hickory_proto::{
+            op::ResponseCode,
+            rr::{Name, RecordType},
+        };
+        // `nameserver-policy-exclusive` propagates to the node resolver: it
+        // only owns MATCHED entries (miss always falls through to
+        // `proxy-server-nameserver`), so propagation is the coherent single
+        // knob — a dedicated node upstream's failure is not silently masked
+        // by the general node pool.
+        for exclusive in [false, true] {
+            let cfg = node_policy_config(&format!(
+                "dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://refused]\n  nameserver-policy-exclusive: {exclusive}\n  proxy-server-nameserver-policy:\n    '+.node.test': rcode://name_error\n"
+            )).await;
+            let proxy = cfg.proxy_resolver.unwrap();
+            assert_eq!(proxy.mode(), DnsMode::Normal);
+            assert_eq!(
+                proxy
+                    .nameserver_policy()
+                    .expect("dedicated policy")
+                    .is_exclusive(),
+                exclusive
+            );
+            for (host, expected) in [
+                ("a.node.test", ResponseCode::NXDomain),
+                ("other.test", ResponseCode::Refused),
+            ] {
+                let name = Name::from_ascii(host).unwrap();
+                let answer = proxy
+                    .forward_generic(host, &name, RecordType::TXT)
+                    .await
+                    .unwrap();
+                assert_eq!(answer.metadata.response_code, expected);
+                let ordinary = cfg
+                    .resolver
+                    .forward_generic(host, &name, RecordType::TXT)
+                    .await
+                    .unwrap();
+                assert_eq!(ordinary.metadata.response_code, ResponseCode::NoError);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn node_policy_exclusive_failure_does_not_use_default_pool() {
+        use hickory_proto::rr::{Name, RecordType};
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg = node_policy_config(&format!(
+            "dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  nameserver-policy-exclusive: true\n  proxy-server-nameserver-policy:\n    node.test: '{}'\n", silent.local_addr().unwrap()
+        )).await;
+        let proxy = cfg.proxy_resolver.unwrap();
+        let name = Name::from_ascii("node.test").unwrap();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            proxy.forward_generic("node.test", &name, RecordType::TXT),
+        )
+        .await
+        .unwrap();
+        assert!(
+            answer.is_none(),
+            "a failed policy must not fall through to the successful default pool"
+        );
+        let mut packet = [0u8; 2048];
+        assert!(
+            silent.try_recv_from(&mut packet).is_ok(),
+            "the selected policy upstream must actually receive a query"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_policy_is_ignored_without_its_resolver_or_dns() {
+        for yaml in [
+            "dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver-policy: {node.test: 'broken://value'}\n",
+            "dns:\n  enable: false\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy: {node.test: 'broken://value'}\n",
+        ] {
+            assert!(node_policy_config(yaml).await.proxy_resolver.is_none());
+        }
+    }
+
+    #[test]
+    fn node_policy_discovers_provider_and_geosite_keys() {
+        let raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: true\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    'rule-set:nodes': rcode://success\n    'geosite:private': rcode://success\n").unwrap();
+        assert!(dns_needs_rule_providers(&raw));
+        assert!(dns_policy_keys(&raw).any(|key| key == "geosite:private"));
+    }
+
+    #[tokio::test]
+    async fn node_policy_rejects_circular_proxy_before_bootstrap() {
+        let raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    node.test: 'tcp://policy.invalid#Proxy'\n").unwrap();
+        let registry = stub_registry(&[("Proxy", "node.test:443")]);
+        let error = parse_dns(&raw, None, None, &registry, None, &HashMap::new(), None)
+            .await
+            .err()
+            .expect("self-dependent node policy must be rejected");
+        assert!(error.to_string().contains("proxy-server-nameserver-policy"));
+    }
+
+    #[tokio::test]
+    async fn node_policy_rejects_declared_chain_when_group_selects_reject() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            r#"
+proxies:
+  - {name: Node, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: example, dialer-proxy: G}
+  - {name: Front, type: ss, server: front.invalid, port: 443, cipher: aes-128-gcm, password: example}
+proxy-groups:
+  - {name: G, type: select, proxies: [REJECT, Front]}
+dns:
+  enable: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+  proxy-server-nameserver-policy:
+    node.test: tcp://192.0.2.53#Node
+"#,
+        )
+        .unwrap();
+        let error = crate::build_config(raw, None)
+            .await
+            .err()
+            .expect("declared chain must be rejected even when its current pick sends nothing");
+        assert!(
+            error.to_string().contains("independent bootstrap"),
+            "{error}"
+        );
+    }
+
+    /// The relay-based `DialerProxyAdapter` fallback (a `type: direct`
+    /// node cannot take an injected dialer — it is a raw egress) is not
+    /// a `WrappedProxy` — the validator must see its declared chain
+    /// through `has_configured_dialer`, or a front group parked on REJECT
+    /// would let the tag pass.
+    #[tokio::test]
+    async fn node_policy_rejects_dpa_chain_when_front_selects_reject() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            r#"
+proxies:
+  - {name: Node, type: direct, dialer-proxy: G}
+  - {name: Front, type: ss, server: front.invalid, port: 443, cipher: aes-128-gcm, password: example}
+proxy-groups:
+  - {name: G, type: select, proxies: [REJECT, Front]}
+dns:
+  enable: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+  proxy-server-nameserver-policy:
+    node.test: tcp://192.0.2.53#Node
+"#,
+        )
+        .unwrap();
+        let error = crate::build_config(raw, None).await.err().expect(
+            "relay-wrapper chain must be rejected even when its current pick sends nothing",
+        );
+        assert!(
+            error.to_string().contains("independent bootstrap"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn node_policy_yaml_roundtrip_keeps_document_order() {
+        let yaml = "dns:\n  enable: true\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    'z.test': rcode://success\n    'a.test': rcode://refused\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let encoded = serde_saphyr::to_string(&raw).unwrap();
+        let start = encoded
+            .find("proxy-server-nameserver-policy:")
+            .expect("policy preserved");
+        let policy = &encoded[start..];
+        assert!(policy.find("z.test").unwrap() < policy.find("a.test").unwrap());
+    }
+    #[tokio::test]
+    async fn node_policy_inline_provider_reload_uses_candidate_generation() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://refused]\n  proxy-server-nameserver-policy:\n    'rule-set:nodes': rcode://name_error\nrule-providers:\n  nodes:\n    type: inline\n    behavior: domain\n    payload: ['old.node.test']\n";
+        let mut raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let old = crate::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+            .await
+            .unwrap()
+            .proxy_resolver
+            .unwrap();
+        raw.rule_providers
+            .as_mut()
+            .unwrap()
+            .get_mut("nodes")
+            .unwrap()
+            .payload = Some(vec!["new.node.test".into()]);
+        let new = crate::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+            .await
+            .unwrap()
+            .proxy_resolver
+            .unwrap();
+        assert!(old
+            .nameserver_policy()
+            .unwrap()
+            .lookup("old.node.test")
+            .is_some());
+        assert!(new
+            .nameserver_policy()
+            .unwrap()
+            .lookup("old.node.test")
+            .is_none());
+        assert!(new
+            .nameserver_policy()
+            .unwrap()
+            .lookup("new.node.test")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn node_policy_rejects_provider_dependency_before_fetch_on_all_build_paths() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw: RawConfig = serde_saphyr::from_str(&format!(
+            "dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    'rule-set:nodes': rcode://success\nrule-providers:\n  nodes:\n    type: http\n    behavior: domain\n    url: 'http://{}/rules'\n", listener.local_addr().unwrap()
+        )).unwrap();
+        let built = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::build_config(raw.clone(), None),
+        )
+        .await
+        .unwrap();
+        assert!(built
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("independent bootstrap"));
+        let reloaded = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(reloaded
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("independent bootstrap"));
+        assert!(crate::rebuild_from_raw(&raw)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("independent bootstrap"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "rejected configs must not fetch the condition provider first"
+        );
+        let mut independent = raw;
+        independent
+            .rule_providers
+            .as_mut()
+            .unwrap()
+            .get_mut("nodes")
+            .unwrap()
+            .proxy = Some("DIRECT".into());
+        assert!(validate_node_policy_sources(&independent).is_err());
+        independent
+            .rule_providers
+            .as_mut()
+            .unwrap()
+            .get_mut("nodes")
+            .unwrap()
+            .url = Some("https://provider.node.test/rules".into());
+        assert!(validate_node_policy_sources(&independent).is_err());
+    }
+
+    #[tokio::test]
+    async fn node_policy_ip_proxy_does_not_bootstrap_remote_dns_hostname() {
+        let raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    node.test: 'tcp://policy.invalid#Proxy'\n").unwrap();
+        let registry = stub_registry(&[("Proxy", "192.0.2.1:443")]);
+        let config = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            parse_dns(&raw, None, None, &registry, None, &HashMap::new(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resolver = config.proxy_resolver.unwrap();
+        assert!(resolver
+            .nameserver_policy()
+            .unwrap()
+            .lookup("node.test")
+            .unwrap()
+            .nameservers[0]
+            .is_proxied());
+    }
+
+    #[tokio::test]
+    async fn node_policy_keeps_real_resolution_under_fake_ip_mode() {
+        let cfg = node_policy_config("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  proxy-server-nameserver-policy:\n    node.test: rcode://name_error\n").await;
+        let fake = cfg.resolver.lookup_ipv4("node.test").await.unwrap();
+        assert!(cfg.resolver.is_fake_ip(fake));
+        let proxy = cfg.proxy_resolver.unwrap();
+        assert_eq!(proxy.mode(), DnsMode::Normal);
+        assert!(proxy.lookup_ipv4("node.test").await.is_none());
+    }
+
+    #[cfg(not(feature = "dns-quic"))]
+    #[tokio::test]
+    async fn node_policy_h3_capability_is_checked_before_client_construction() {
+        // Global prefer-h3 does not rewrite node-policy entries; an explicit
+        // `?h3=` entry is still capability-gated before client construction.
+        let raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  prefer-h3: true\n  proxy-server-nameserver-policy:\n    node.test: 'https://192.0.2.1/dns-query?h3=prefer'\n").unwrap();
+        let error = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("dns-quic"));
+    }
+
+    #[cfg(not(feature = "dns-quic"))]
+    #[tokio::test]
+    async fn node_policy_plain_https_entry_ignores_prefer_h3() {
+        // Global prefer-h3 must not rewrite node-policy entries: a bare
+        // `https://` node entry stays HTTP/2-capable and parses fine on a
+        // build without `dns-quic`.
+        let raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: true\n  nameserver: [rcode://success]\n  proxy-server-nameserver: [rcode://success]\n  prefer-h3: true\n  proxy-server-nameserver-policy:\n    node.test: 'https://192.0.2.1/dns-query'\n").unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
     }
 }

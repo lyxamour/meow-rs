@@ -1,20 +1,31 @@
 //! Outbound proxy protocol implementations and groups for the meow-rs kernel.
 //!
 //! Adapters for Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS,
-//! HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest, Fallback,
-//! LoadBalance, and Relay groups.
+//! WireGuard, HTTP, SOCKS5, Direct, and Reject, plus Selector, URLTest,
+//! Fallback, LoadBalance, and Relay groups.
 
 /// BoringSSL record-layer AEAD shared by Snell, VMess and VLESS encryption.
 #[cfg(any(feature = "snell", feature = "vmess", feature = "vless-encryption"))]
 mod aead;
+#[cfg(any(
+    feature = "gost-plugin",
+    feature = "shadow-tls",
+    feature = "restls",
+    feature = "anytls"
+))]
+mod certificate_pin;
 pub mod dialer;
 pub mod direct;
+pub mod dns_adapter;
+#[cfg(feature = "ss-obfs")]
+mod first_flight;
 pub mod group;
 pub mod health;
 pub mod http_adapter;
 #[cfg(feature = "mux")]
 pub mod mux;
 pub mod reject;
+pub mod rematch;
 pub mod socks5_adapter;
 pub mod stream_conn;
 #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
@@ -26,21 +37,33 @@ pub mod unavailable;
 
 #[cfg(feature = "ech-tls-tunnel")]
 pub mod ech_tls_tunnel;
-#[cfg(feature = "ss")]
+#[cfg(feature = "gost-plugin")]
 pub mod gost_plugin;
-#[cfg(feature = "ss")]
+#[cfg(feature = "jls")]
 pub mod jls_plugin;
 #[cfg(feature = "kcptun")]
 pub mod kcptun_plugin;
-#[cfg(feature = "ss")]
+// The shared SIP003 opts helpers are consumed only by the built-in plugin
+// transports — each an opt-in feature on top of `ss`.
+#[cfg(any(
+    feature = "ss-v2ray-plugin",
+    feature = "gost-plugin",
+    feature = "shadow-tls",
+    feature = "restls",
+    feature = "jls",
+    feature = "kcptun",
+    feature = "ech-tls-tunnel"
+))]
 mod plugin_util;
-#[cfg(feature = "ss")]
+#[cfg(feature = "restls")]
 pub mod restls_plugin;
-#[cfg(feature = "ss")]
+#[cfg(feature = "shadow-tls")]
 pub mod shadow_tls_plugin;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_adapter;
 #[cfg(feature = "ss")]
+pub mod shadowsocks_fast;
+#[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 
 /// `uot.AddrParser` per-packet address headers — shared by the anytls and
@@ -59,14 +82,24 @@ pub use snell::{SnellAdapter, SnellObfs, SnellV6Mode, SnellVersion};
 #[cfg(feature = "anytls")]
 pub mod anytls_adapter;
 #[cfg(feature = "anytls")]
-pub use anytls_adapter::AnytlsAdapter;
+pub use anytls_adapter::{AnytlsAdapter, AnytlsTlsOptions};
 
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
 #[cfg(feature = "hysteria2")]
 pub mod hysteria2_adapter;
 #[cfg(feature = "hysteria2")]
+pub use hysteria2::ReceiveWindows as Hy2ReceiveWindows;
+#[cfg(feature = "hysteria2")]
+pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
+#[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
+/// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —
+/// opt-in feature `wireguard` (issue #899 Phase-1).
+#[cfg(feature = "wireguard")]
+pub mod wireguard;
+#[cfg(feature = "wireguard")]
+pub use wireguard::{WireGuardAdapter, WireGuardConfig};
 
 #[cfg(feature = "vless")]
 pub(crate) mod vless;
@@ -77,26 +110,37 @@ pub mod vless_adapter;
 pub mod vmess;
 
 pub use direct::DirectAdapter;
+pub use dns_adapter::DnsAdapter;
 pub use group::dialer_proxy::DialerProxyAdapter;
 pub use group::fallback::FallbackGroup;
 pub use group::load_balance::{LbStrategy, LoadBalanceGroup};
 pub use group::relay::RelayGroup;
 pub use group::selector::SelectorGroup;
-pub use group::selector_store::SelectorStore;
+pub use group::selector_store::{SelectionBacking, SelectorStore, SelectorWriter};
 pub use group::urltest::UrlTestGroup;
 pub use http_adapter::HttpAdapter;
 pub use reject::RejectAdapter;
+pub use rematch::RematchAdapter;
 #[cfg(feature = "ss")]
 pub use shadowsocks_adapter::ShadowsocksAdapter;
 pub use socks5_adapter::Socks5Adapter;
 pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
-pub use trojan::TrojanAdapter;
-pub use unavailable::UnavailableAdapter;
+pub use trojan::{TrojanAdapter, TrojanTransportMode};
+pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
+
+#[cfg(feature = "vless")]
+pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
+
+/// Inbound (server-side) VLESS Vision protocol surface: bounded request
+/// decoder, constant response header and the role-separated server padding
+/// codec.  Internal modules stay crate-private behind it.
+#[cfg(feature = "vless-vision")]
+pub use vless::inbound as vless_inbound;
 
 #[cfg(feature = "vless-encryption")]
 pub use vless::encryption::{parse_client_encryption, ClientInstance as VlessEncryptionClient};

@@ -1,10 +1,13 @@
-//! Test helpers shared by the provider modules.
+//! Test helpers shared by this crate's unit tests.
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use meow_common::adapter::Proxy;
 use meow_common::logbook::{self, Entry, Query};
+use meow_common::Metadata;
 use parking_lot::{Mutex, MutexGuard};
 
 /// A provider origin the test steers: counts requests, answers with the
@@ -83,6 +86,76 @@ pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
+/// Captures WARN lines while held. `set_default` is thread-local, so the
+/// guard spans the awaits of a current-thread `#[tokio::test]` and never
+/// sees a parallel test's lines.
+pub(crate) struct WarnCapture {
+    sink: WarnSink,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+#[derive(Clone)]
+struct WarnSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarnSink {
+    type Writer = WarnSink;
+    fn make_writer(&'a self) -> WarnSink {
+        self.clone()
+    }
+}
+
+impl WarnCapture {
+    pub(crate) fn start() -> Self {
+        let sink = WarnSink(Arc::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        Self {
+            sink,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// The lines captured since the last call.
+    pub(crate) fn take(&self) -> String {
+        let captured = std::mem::take(&mut *self.sink.0.lock().unwrap());
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+}
+
+/// `tracing` caches per-callsite `Interest` process-globally, and any
+/// `with_default` enter/exit rebuilds that cache. A `warn!` evaluated on
+/// a parallel test thread while no subscriber is active then caches
+/// `Interest::never` — and the event is dropped *even inside a later
+/// `with_default` scope*, which flakes the scoped warn-capture tests.
+/// Installing a discarding GLOBAL default once makes bare threads
+/// register `always`/`never` under it instead, so a `never` can only
+/// stick for callsites this level would filter anyway. `WARN` matches
+/// every capture site; raise it if a test ever captures below WARN.
+/// `set_global_default` is once-per-process — later calls fail and are
+/// ignored.
+pub(crate) fn install_global_discard_subscriber() {
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
+}
+
 /// The process-wide logbook, installed in a temporary directory for one
 /// test at a time and uninstalled on drop. Tests that do not take it record
 /// into it meanwhile, so a test reads its own subjects only.
@@ -118,4 +191,140 @@ impl Drop for TestLogbook {
     fn drop(&mut self) {
         logbook::uninstall();
     }
+}
+
+/// Serializes tests that observe [`crate::ech_dns::ECH_LOOKUPS`] — a
+/// process-global counter a parallel test doing a real lookup could
+/// otherwise interleave. Tokio-aware so it may be held across `.await`
+/// (plain `#[test]` callers use `blocking_lock()`).
+pub(crate) fn ech_dns_serial() -> &'static tokio::sync::Mutex<()> {
+    static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// How a [`ScriptedProxy`]'s `dial_tcp` behaves.
+#[derive(Clone, Copy)]
+pub(crate) enum Dial {
+    /// Fails at once — an unreachable upstream refusing the connect.
+    Fail,
+    /// Never completes — an upstream with no protocol-level connect timeout.
+    Hang,
+    /// Moves the paused clock `by`, resumes it, then hangs. Under
+    /// `start_paused` that expires a dial timeout of `by` or less at once,
+    /// while any later real socket I/O runs on the real clock: with a plain
+    /// [`Dial::Hang`], tokio's auto-advance would also expire timeouts that
+    /// wait on real I/O (a direct fallback's loopback connect).
+    Expire { by: Duration },
+}
+
+/// A `Proxy` whose TCP dial follows a [`Dial`] script. It counts dials.
+pub(crate) struct ScriptedProxy {
+    name: &'static str,
+    dial: Dial,
+    dials: AtomicUsize,
+    health: meow_common::ProxyHealth,
+}
+
+impl ScriptedProxy {
+    pub(crate) fn arc(name: &'static str, dial: Dial) -> Arc<dyn Proxy> {
+        Arc::new(Self {
+            name,
+            dial,
+            dials: AtomicUsize::new(0),
+            health: meow_common::ProxyHealth::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl meow_common::ProxyAdapter for ScriptedProxy {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn adapter_type(&self) -> meow_common::AdapterType {
+        meow_common::AdapterType::Direct
+    }
+    fn addr(&self) -> &str {
+        ""
+    }
+    fn support_udp(&self) -> bool {
+        false
+    }
+    async fn dial_tcp(
+        &self,
+        _m: &Metadata,
+    ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        match self.dial {
+            Dial::Fail => Err(meow_common::MeowError::NotSupported(format!(
+                "{}: connect refused",
+                self.name
+            ))),
+            Dial::Hang => std::future::pending().await,
+            Dial::Expire { by } => {
+                tokio::time::advance(by).await;
+                tokio::time::resume();
+                std::future::pending().await
+            }
+        }
+    }
+    async fn dial_udp(
+        &self,
+        _m: &Metadata,
+    ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+        Err(meow_common::MeowError::NotSupported(format!(
+            "{}: dial_udp",
+            self.name
+        )))
+    }
+    fn health(&self) -> &meow_common::ProxyHealth {
+        &self.health
+    }
+}
+
+impl Proxy for ScriptedProxy {
+    fn alive(&self) -> bool {
+        true
+    }
+    fn alive_for_url(&self, _url: &str) -> bool {
+        true
+    }
+    fn last_delay(&self) -> u16 {
+        0
+    }
+    fn last_delay_for_url(&self, _url: &str) -> u16 {
+        0
+    }
+    fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+        Vec::new()
+    }
+}
+
+/// Serve a `200 OK` carrying `body` to every connection accepted on
+/// `127.0.0.1`, counting them — a direct fallback or a multi-DB download
+/// dials more than once, and "this URL was never dialed" is a zero count.
+pub(crate) async fn serve_body(body: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let hits = Arc::clone(&hits);
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        }
+    });
+    (addr, hits)
 }

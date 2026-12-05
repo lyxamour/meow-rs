@@ -13,7 +13,6 @@ use meow_config::proxy_provider::{load_proxy_providers, ProxyProvider};
 use meow_config::raw::{RawConfig, RawSubscription};
 use meow_config::rule_provider_refresh::RefreshSupervisor;
 use meow_dns::Resolver;
-use meow_proxy::SelectorStore;
 use meow_trie::DomainTrie;
 use meow_tunnel::Tunnel;
 use parking_lot::RwLock;
@@ -85,7 +84,7 @@ struct Fixture {
 
 /// Shared scaffolding: a two-node file provider `prov` and an origin
 /// serving `sub_body` as subscription `s`. The loop is NOT spawned here —
-/// each test finishes arranging global state (e.g. the SelectorStore)
+/// each test finishes arranging shared state (e.g. the selection backing)
 /// before calling [`spawn_loop`] so the first pass can't race it.
 async fn fixture(sub_body: &'static str) -> Fixture {
     let sub_addr = spawn_origin(sub_body).await;
@@ -117,7 +116,7 @@ async fn fixture_at(sub_addr: std::net::SocketAddr) -> Fixture {
     )
     .unwrap();
 
-    let raw: RawConfig = serde_yaml::from_str(&format!(
+    let raw: RawConfig = serde_saphyr::from_str(&format!(
         "mode: rule\n\
          proxy-providers:\n\
          \x20 prov:\n\
@@ -189,7 +188,7 @@ async fn fixture_at(sub_addr: std::net::SocketAddr) -> Fixture {
     }
 }
 
-fn spawn_loop(fx: &Fixture) {
+fn spawn_loop(fx: &Fixture) -> tokio::task::JoinHandle<()> {
     tokio::spawn(meow_app::subscription_refresh::run_loop(
         Arc::clone(&fx.raw_config),
         fx.tunnel.clone(),
@@ -200,7 +199,8 @@ fn spawn_loop(fx: &Fixture) {
         fx.provider_dialer_registry.clone(),
         Arc::new(RefreshSupervisor::default()),
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
-    ));
+        Vec::new(),
+    ))
 }
 
 /// Poll the tunnel until group `name` is committed by the refresh loop.
@@ -240,9 +240,10 @@ async fn refreshed_use_group_keeps_provider_members() {
 }
 
 /// The user's persisted `select` choice must survive a refresh commit.
-/// `rebuild_from_raw_runtime` wires `SelectorStore::global()` into the
-/// rebuilt groups; the plain resolver variant builds them with no store,
-/// resetting `selected` to the first member on every refresh.
+/// `rebuild_from_raw_runtime` attaches the tunnel's `SelectionBacking`
+/// to the rebuilt groups; a backing that was never installed resolves to
+/// `unpersisted()`, so groups would come up with no store and reset
+/// `selected` to the first member on every refresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refreshed_select_group_keeps_persisted_choice() {
     let fx = fixture(
@@ -256,17 +257,23 @@ async fn refreshed_select_group_keeps_persisted_choice() {
     )
     .await;
 
-    // Persist `sel-g → node-b` BEFORE the loop spawns — `with_store`
-    // reads the store once at group construction, so the choice must be
-    // in place before the first refresh commits.
-    // NOTE: `SelectorStore::open` binds the process-global on first call
-    // and later `open`s never rebind it — under plain `cargo test` this
-    // store leaks into sibling tests' `rebuild_from_raw_runtime` groups
-    // (harmless today: priming is keyed by group name). Nextest gives
-    // each test its own process, so CI is immune; keep it that way by
-    // not asserting `global()` identity in other tests of this file.
-    let store = SelectorStore::open(fx.dir.path().join("sel.json"));
-    store.set("sel-g", "node-b");
+    // Install the config-scoped backing the way startup does: file under
+    // the config's cache dir, opened+committed for an enabled
+    // `profile.store-selected`. Pre-write `sel-g → node-b` BEFORE the
+    // loop spawns — `with_store` reads the store once at group
+    // construction, so the choice must be on disk before the first
+    // refresh commits.
+    std::fs::write(
+        fx.dir.path().join("selector-cache.json"),
+        r#"{"sel-g": "node-b"}"#,
+    )
+    .unwrap();
+    let backing = Arc::new(meow_proxy::SelectionBacking::new(Some(
+        fx.dir.path().join("selector-cache.json"),
+    )));
+    backing.prepare_sync(true);
+    backing.commit(true);
+    fx.tunnel.set_selection_backing(backing);
     spawn_loop(&fx);
 
     let group = wait_group(&fx.tunnel, "sel-g").await;
@@ -376,6 +383,7 @@ async fn delete_during_in_flight_refresh_discards_payload() {
             applied_proxies: Vec::new(),
             applied_groups: Vec::new(),
             applied_rules: Vec::new(),
+            extra: Default::default(),
         });
     spawn_loop(&fx);
 
@@ -506,17 +514,17 @@ async fn interval_refresh_preserves_local_sections() {
         raw.proxies = Some(vec![HashMap::from([
             (
                 "name".to_string(),
-                serde_yaml::Value::String("selfhop".to_string()),
+                serde_json::Value::String("selfhop".to_string()),
             ),
             (
                 "type".to_string(),
-                serde_yaml::Value::String("http".to_string()),
+                serde_json::Value::String("http".to_string()),
             ),
             (
                 "server".to_string(),
-                serde_yaml::Value::String("127.0.0.1".to_string()),
+                serde_json::Value::String("127.0.0.1".to_string()),
             ),
-            ("port".to_string(), serde_yaml::Value::Number(9.into())),
+            ("port".to_string(), serde_json::Value::Number(9.into())),
         ])]);
         raw.rules = Some(vec![
             "DOMAIN,x.test,REJECT".to_string(),
@@ -643,6 +651,7 @@ async fn refresh_fetches_through_subscription_proxy() {
                 applied_proxies: Vec::new(),
                 applied_groups: Vec::new(),
                 applied_rules: Vec::new(),
+                extra: Default::default(),
             },
         );
     }
@@ -708,7 +717,7 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
     let dir = tempfile::tempdir().unwrap();
     // No `proxy-providers:` — a `file` provider `path:` hard-errors under
     // `cache_dir: None`, which is exactly the strictness contract.
-    let raw: RawConfig = serde_yaml::from_str(&format!(
+    let raw: RawConfig = serde_saphyr::from_str(&format!(
         "mode: rule\n\
          subscriptions:\n\
          \x20 - name: s\n\
@@ -736,6 +745,7 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
         fx.provider_dialer_registry.clone(),
         Arc::new(RefreshSupervisor::default()),
         Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
+        Vec::new(),
     ));
 
     wait_group(&fx.tunnel, "node-1").await;
@@ -769,7 +779,9 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
 /// on a timer.
 #[tokio::test]
 async fn refreshed_trusttunnel_provider_commits_with_a_dead_placeholder() {
-    let provider_address = spawn_origin("proxies:\n  - {name: invalid, type: trusttunnel, server: vpn.example.test, port: 443, username: fixture, password: test-only, quic: true}\n").await;
+    // `invalid` lacks `username`, so every feature set rejects it: a
+    // `quic: true` node alone parses under `trusttunnel-h3`.
+    let provider_address = spawn_origin("proxies:\n  - {name: invalid, type: trusttunnel, server: vpn.example.test, port: 443, password: test-only}\n").await;
     let fx = fixture("proxies: []\nproxy-groups:\n  - {name: front, type: select, proxies: [DIRECT]}\n  - {name: new-group, type: select, use: [prov]}\nrules: ['MATCH,new-group']\n").await;
     let original = Arc::clone(fx.proxy_providers.get("prov").unwrap().value());
     let live: HashMap<_, _> = fx
@@ -783,16 +795,22 @@ async fn refreshed_trusttunnel_provider_commits_with_a_dead_placeholder() {
         &live,
         Some(fx.dir.path()),
         &fx.provider_dialer_registry,
+        &fx.tunnel.selection_backing(),
+        &fx.tunnel.dns_outbound_cell(),
     )
     .unwrap();
     fx.tunnel
         .set_dialer_registry(fx.provider_dialer_registry.clone());
-    fx.tunnel
-        .update_routing(initial.proxies, initial.rules, initial.dialer_registry);
+    fx.tunnel.update_routing(
+        initial.proxies,
+        initial.rules,
+        initial.sub_rules,
+        initial.dialer_registry,
+    );
     // Stage a redefined provider while its live slot still holds the
     // last-good generation. The new front only exists in the fetched
     // subscription, so the acquisition must use the published route map.
-    let declaration = serde_yaml::from_str(&format!(
+    let declaration = serde_saphyr::from_str(&format!(
         "type: http\nurl: http://{provider_address}/provider\nproxy: front\npath: redefined.yaml\n"
     ))
     .unwrap();
@@ -829,5 +847,112 @@ async fn refreshed_trusttunnel_provider_commits_with_a_dead_placeholder() {
             .await
             .is_err(),
         "a placeholder must fail the dial instead of leaking it direct"
+    );
+}
+
+/// Same wire shape as [`spawn_origin`], but the response body is read from
+/// a shared cell on every request — the test can swap the payload between
+/// phases (good → defective → healed) without restarting the listener.
+async fn spawn_switchable_origin(
+    body: Arc<std::sync::Mutex<&'static str>>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = Arc::clone(&body);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut head = Vec::new();
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            head.extend_from_slice(&buf[..n]);
+                            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let body = *body.lock().unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Option C / issue #533: under `strict`, a subscription *payload* defect is
+/// remote-origin content — the loop calls `subscription_failed` and stamps
+/// `last_updated` (so the same bad payload is not re-downloaded until
+/// `interval`) instead of failing anything. The previously applied
+/// contribution stays live, and when the origin heals the next eligible
+/// pass commits the new payload and replaces the tracked contribution.
+///
+/// The defect below — a non-mapping `proxies:` entry — is only fatal under
+/// strict (`subscription.rs` shape gate); lenient would warn-skip it and
+/// apply an empty contribution, deleting the old node. Strict keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_subscription_payload_defect_stamps_and_heals() {
+    let body = Arc::new(std::sync::Mutex::new(
+        "proxies:\n  - {name: node-1, type: http, server: 127.0.0.1, port: 9}\n",
+    ));
+    let sub_addr = spawn_switchable_origin(Arc::clone(&body)).await;
+    let fx = fixture_at(sub_addr).await;
+    fx.raw_config.write().strict = Some(true);
+
+    // Pass 1 — the good payload commits `node-1` as the contribution.
+    let task = spawn_loop(&fx);
+    wait_group(&fx.tunnel, "node-1").await;
+    task.abort();
+
+    // Pass 2 — shape-defective payload: `subscription_failed` +
+    // `last_updated` stamp; `node-1` stays live. (`last_updated` is
+    // backdated to make the entry eligible in this fresh loop instance —
+    // each spawned loop runs its first pass immediately.)
+    *body.lock().unwrap() = "proxies: [42]\n";
+    fx.raw_config.write().subscriptions.as_mut().unwrap()[0].last_updated = Some(0);
+    let task = spawn_loop(&fx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let stamped = fx.raw_config.read().subscriptions.as_ref().unwrap()[0].last_updated;
+            if stamped != Some(0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the payload defect must stamp last_updated (interval-bounded retry)");
+    task.abort();
+    assert!(
+        fx.tunnel.proxy("node-1").is_some(),
+        "the previously applied contribution must be retained"
+    );
+
+    // Pass 3 — healed payload commits and replaces the contribution.
+    *body.lock().unwrap() =
+        "proxies:\n  - {name: node-2, type: http, server: 127.0.0.1, port: 9}\n";
+    fx.raw_config.write().subscriptions.as_mut().unwrap()[0].last_updated = Some(0);
+    let task = spawn_loop(&fx);
+    wait_group(&fx.tunnel, "node-2").await;
+    task.abort();
+    assert!(
+        fx.tunnel.proxy("node-1").is_none(),
+        "the healed payload replaces the previous contribution"
+    );
+    assert_eq!(
+        fx.raw_config.read().subscriptions.as_ref().unwrap()[0].applied_proxies,
+        vec!["node-2".to_string()]
     );
 }

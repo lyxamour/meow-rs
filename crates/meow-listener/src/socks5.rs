@@ -1,5 +1,5 @@
 use crate::sniffer::SnifferRuntime;
-use meow_common::{AuthConfig, ConnType, Metadata, Network};
+use meow_common::{AuthConfig, ConnType, InboundRouteOverride, Metadata, Network};
 use meow_tunnel::{route_inbound_tcp, Tunnel};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,7 +16,14 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 const REP_SUCCESS: u8 = 0x00;
+/// RFC 1928 `X'01'` general SOCKS server failure.
+const REP_GENERAL_FAILURE: u8 = 0x01;
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
 pub async fn handle_socks5(
     tunnel: &Tunnel,
     mut stream: TcpStream,
@@ -25,6 +32,8 @@ pub async fn handle_socks5(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
+    routing_mark: Option<u32>,
 ) {
     match handle_socks5_inner(
         tunnel,
@@ -34,6 +43,7 @@ pub async fn handle_socks5(
         auth,
         in_name,
         in_port,
+        route_override,
     )
     .await
     {
@@ -51,12 +61,22 @@ pub async fn handle_socks5(
                 src_addr,
                 requested_ip,
                 requested_port,
-                &Metadata {
-                    in_name: in_name.into(),
-                    in_port,
-                    in_user: in_user.as_deref().map(Into::into),
-                    ..Default::default()
+                &{
+                    // The named listener's `proxy:`/`rule:` override rides
+                    // the inbound tag into every association flow — the
+                    // UDP session metadata clones it below.
+                    let mut inbound = Metadata {
+                        in_name: in_name.into(),
+                        in_port,
+                        in_user: in_user.as_deref().map(Into::into),
+                        ..Default::default()
+                    };
+                    if let Some(ov) = route_override {
+                        ov.apply(&mut inbound);
+                    }
+                    inbound
                 },
+                routing_mark,
             )
             .await
             {
@@ -79,6 +99,11 @@ enum PostHandshake {
     },
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
 async fn handle_socks5_inner(
     tunnel: &Tunnel,
     stream: &mut TcpStream,
@@ -87,6 +112,7 @@ async fn handle_socks5_inner(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
 ) -> Result<PostHandshake, Box<dyn std::error::Error + Send + Sync>> {
     let deadline = tokio::time::Instant::now() + crate::DEFAULT_HANDSHAKE_TIMEOUT;
     // 1. Version/method negotiation
@@ -184,6 +210,28 @@ async fn handle_socks5_inner(
         return Err(format!("unsupported SOCKS5 command: {cmd}").into());
     }
 
+    // A domain the rules would match differently from how an outbound peer
+    // parses it (`a@evil.com` misses `DOMAIN,evil.com,REJECT` yet reads as
+    // `evil.com` in a CONNECT authority) is refused before any dial
+    // (issue #734).
+    // An empty `ATYP_DOMAIN` name names nothing and is refused the same way.
+    if dst_ip.is_none() && !meow_common::is_valid_host(&host) {
+        let reply = [
+            SOCKS5_VERSION,
+            REP_GENERAL_FAILURE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        stream.write_all(&reply).await?;
+        return Err(format!("SOCKS5 CONNECT to non-hostname {host:?}").into());
+    }
+
     // 3. Send success reply
     let reply = [
         SOCKS5_VERSION,
@@ -213,6 +261,11 @@ async fn handle_socks5_inner(
         in_user: in_user.as_deref().map(Into::into),
         ..Default::default()
     };
+    // The named listener's `proxy:`/`rule:` override stamps before the
+    // sniff and the route scan (upstream Additions order).
+    if let Some(ov) = route_override {
+        ov.apply(&mut metadata);
+    }
 
     // Sniff TLS SNI or HTTP Host header from the initial payload bytes.
     if let Some(rt) = sniffer {

@@ -87,7 +87,12 @@ async fn tcp_exchange(addr: SocketAddr, wire: &[u8], proxy: Option<&Arc<dyn Prox
 }
 ```
 
-For UDP-via-proxy, fall through to TCP DNS automatically (most proxies don't relay arbitrary UDP). Document this in the config docs — users wanting true UDP-over-proxy must set `udp: true` on the proxy AND use `tcp://` URL form (the TCP fallback is the safer default).
+Literal-address UDP nameservers use the selected adapter's UDP association when
+`support_udp()` is true. TCP-only adapters and hostname nameservers retain the
+TCP path; `tcp://` explicitly selects TCP regardless of UDP support. A validated
+truncated answer retries TCP through the same adapter under the original query
+deadline. Send/read errors do not silently switch transports or bypass the proxy.
+Each query closes its association on completion, failure, timeout or cancellation.
 
 For DoT/DoH, layer `tokio_rustls` / HTTP/1.1 over the `Box<dyn AsyncRead+AsyncWrite>` exactly as today — the existing TLS connector is generic over `IO: AsyncRead + AsyncWrite + Unpin`.
 
@@ -106,7 +111,6 @@ resolver before swapping the route table so no query observes a dead cell.
 
 ### What this ADR does NOT cover
 
-- **UDP-native DNS through proxy** when the proxy supports UDP. V1 routes all `#PROXY` queries over TCP. UDP-over-proxy is an optimization that can land later behind a `udp-dns: true` flag.
 - **`fakeip` routing through proxy** — fake-IP synthesis happens *before* the proxy is chosen, so the question is meaningless for fakeip mode.
 - **Per-rule-set DNS routing** (resolve domains in ruleset X via proxy Y). That's `nameserver-policy` territory and is already partially supported.
 
@@ -126,3 +130,69 @@ resolver before swapping the route table so no query observes a dead cell.
 5. Cycle detection on the `dns:` graph.
 6. Integration test with a stub `Proxy` adapter.
 7. Remove feature flag; update config reference docs.
+
+## Addendum (issue #67 phase 2): encrypted DNS through a proxy
+
+The `#PROXY` fragment slot is taken on encrypted entries — `#X` on
+`tls://`/`https://` is SNI (mihomo semantics), so proxy routing there
+uses the canonical `?proxy=NAME` parameter section this ADR reserved:
+
+- `tls://dns.google?proxy=PROXY-JP` — DoT dialed via `PROXY-JP`
+- `https://dns.google/dns-query?proxy=PROXY-JP` — DoH via `PROXY-JP`
+- `tls://8.8.8.8#dns.google?proxy=PROXY-JP` — explicit SNI *and* proxy
+
+`?` sections are legal **only** on `tls://`/`https://`. Using the
+entry's *last* `?` as the boundary: when **any** `&`-separated segment
+of the tail is a `proxy=` key, the `?` section is a parameter section —
+an `&`-separated `k=v` list whose sole defined key is `proxy`
+(unknown/duplicate keys, empty values, and values containing `#?&` fail
+with `InvalidParams`, so `?a=b&proxy=P` errors on the unknown `a`
+rather than silently dropping the proxy tag). When no `&`-separated
+segment is a `proxy=` key, the `?` section is not a parameter section
+and stays part of the URL path verbatim (`https://dns.google/
+dns-query{?name}`-style templates are unaffected); a `proxy=` key in any
+*earlier* `?` section is `InvalidParams`, not a warn — it would ride
+inside the request path and leak the proxy name to the upstream.
+Key detection trims whitespace around the key and is ASCII
+case-insensitive, so `? proxy=`, `?proxy =`, `?\tproxy\t=` and `?Proxy=`
+also mark a parameter section — then fail validation as non-canonical
+spellings, each with its own `InvalidParams` hint; whitespace *inside* a
+key (`?p roxy=`), percent-spellings (`?%20proxy=`), and keys prefixed
+with non-White_Space invisible characters (ZWSP, BOM, soft hyphen,
+word joiner, ZWNJ/ZWJ — none are `char::is_whitespace`) stay path
+material — a recorded residual of the invisible-key class.
+Plain/UDP entries keep `#PROXY`
+and must not carry `?`.
+
+*Revised on review (r15/I1) from the initial spec wording — "a `?` tail
+that does not start with `proxy=` stays in the path" — to per-segment
+detection: a `proxy=` key in any `&` segment marks the section, so a
+tail like `?a=b&proxy=P` is a hard `InvalidParams`, not a path.*
+
+*Detection of the `proxy=` key is ASCII case-insensitive while
+validation stays exact — `?Proxy=`/`?PROXY=` in the last `?` section
+mark it a parameter section and then hard-error with `InvalidParams`
+(canonical-spelling hint) rather than leaking the proxy name into the
+request path; a case-variant segment stranded before a later `?` keeps
+the case-sensitive warn path unchanged.*
+
+Wire-wise the proxy dial happens first, then the ordinary encrypted
+stack runs over the returned stream: `proxy.dial_tcp()` →
+`TlsLayer::connect_typed` → RFC 7766 length-prefixed framing (DoT) or
+an HTTP/1.1 POST `application/dns-message` (DoH). A proxied *hostname*
+upstream is resolved remotely by the proxy — `Metadata` carries
+`host=<domain>`, `dst_ip=None`, `internal=true` — so no local bootstrap
+lookup is needed (the resolver skips bootstrap collection for proxied
+hostname entries). `default-nameserver` still rejects every proxy
+spelling: it is the bootstrap path itself.
+
+Recursion protection is a tokio task-local fence: `proxy_dial` marks
+the task (`meow_common::dns_via_proxy_dial_scope`), and a
+`Resolver::resolve_ips` re-entry under that mark short-circuits to
+hosts/cache/system instead of re-running the upstream pipeline — the
+pipeline may be waiting on the very dial the inner lookup feeds.
+
+Migration aid: `#X` on an encrypted entry that names a configured
+proxy logs a warning pointing at `?proxy=X` (mihomo-style
+`tls://8.8.8.8#PROXY` configs were silently downgraded to SNI-only
+before).

@@ -21,9 +21,9 @@ pub struct MatchResult<'a> {
 /// matching the host** (min-index semantics), not the most-specific pattern.
 /// Under first-match-wins ordering this means a trie hit at `T` proves that
 /// no DOMAIN/DOMAIN-SUFFIX rule earlier than `T` matches the host — and a
-/// trie miss proves none matches at all. Suffix rules are indexed under both
-/// `+.pattern` (subdomains) and the bare pattern (the apex domain itself), so
-/// those proofs hold for every host a suffix rule can match.
+/// trie miss proves none matches at all. Suffix rules are indexed under
+/// `+.pattern`, which natively covers the apex domain plus all subdomains,
+/// so those proofs hold for every host a suffix rule can match.
 ///
 /// The adapter and payload are borrowed from the rule slice after lookup,
 /// which keeps the index compact and avoids per-match result allocation.
@@ -69,12 +69,10 @@ impl DomainIndex {
                 if !indexable_pattern(payload) {
                     return false;
                 }
-                // A suffix rule matches the apex domain itself as well as any
-                // subdomain; index both forms so a trie miss proves no suffix
-                // rule matches.
-                let subdomains = self.trie.insert(&format!("+.{payload}"), index);
-                let apex = self.trie.insert(payload, index);
-                subdomains && apex
+                // `+.` covers the apex domain plus any-depth subdomains
+                // (upstream mihomo semantics) in a single insert, so a trie
+                // miss proves no suffix rule matches.
+                self.trie.insert(&format!("+.{payload}"), index)
             }
             RuleType::DomainWildcard => {
                 // Only the dominant `*.domain` shape is expressible: the
@@ -111,6 +109,13 @@ pub fn star_wildcard_indexable(payload: &str) -> bool {
 /// True iff `payload` is a plain hostname pattern whose trie insertion
 /// matches exactly the hosts the corresponding DOMAIN / DOMAIN-SUFFIX
 /// predicate matches.
+///
+/// This is the runtime side of the dead-key concept `meow_rules::domain_key`
+/// classifies at config load (`domain_exact_payload_is_dead` on `DOMAIN`,
+/// `domain_rule_payload_is_dead` on `DOMAIN-SUFFIX` warn/err on the
+/// same shapes): an empty label, a leading wildcard marker, or a trailing
+/// dot can never equal a normalized `rule_host()`, so the shape is kept on
+/// the linear scan instead of owning a trie slot it could never fill.
 fn indexable_pattern(payload: &str) -> bool {
     !payload.is_empty()
         && payload.is_ascii()
@@ -164,7 +169,16 @@ pub fn match_rules<'rules>(
     for rule in &rules[..scan_end] {
         if let Some(adapter_name) = rule.match_and_resolve(metadata, &helper, probe) {
             match probe.check(adapter_name) {
-                TargetCheck::Usable => {
+                // A rematch verdict is terminal for the pass like Usable.
+                TargetCheck::Usable | TargetCheck::Rematch => {
+                    return Some(MatchResult {
+                        adapter_name,
+                        rule_type: rule.rule_type(),
+                        rule_payload: rule.payload(),
+                    });
+                }
+                TargetCheck::Unusable => {
+                    warn_unusable_target(adapter_name, rule.as_ref());
                     return Some(MatchResult {
                         adapter_name,
                         rule_type: rule.rule_type(),
@@ -184,7 +198,15 @@ pub fn match_rules<'rules>(
         let rule = &rules[trie_idx];
         let adapter_name = rule.adapter();
         match probe.check(adapter_name) {
-            TargetCheck::Usable => {
+            TargetCheck::Usable | TargetCheck::Rematch => {
+                return Some(MatchResult {
+                    adapter_name,
+                    rule_type: rule.rule_type(),
+                    rule_payload: rule.payload(),
+                });
+            }
+            TargetCheck::Unusable => {
+                warn_unusable_target(adapter_name, rule.as_ref());
                 return Some(MatchResult {
                     adapter_name,
                     rule_type: rule.rule_type(),
@@ -201,7 +223,15 @@ pub fn match_rules<'rules>(
     for rule in &rules[tail..] {
         if let Some(adapter_name) = rule.match_and_resolve(metadata, &helper, probe) {
             match probe.check(adapter_name) {
-                TargetCheck::Usable => {
+                TargetCheck::Usable | TargetCheck::Rematch => {
+                    return Some(MatchResult {
+                        adapter_name,
+                        rule_type: rule.rule_type(),
+                        rule_payload: rule.payload(),
+                    });
+                }
+                TargetCheck::Unusable => {
+                    warn_unusable_target(adapter_name, rule.as_ref());
                     return Some(MatchResult {
                         adapter_name,
                         rule_type: rule.rule_type(),
@@ -217,16 +247,28 @@ pub fn match_rules<'rules>(
     None
 }
 
-/// Log a skipped match: the rule matched but its target is absent from the
-/// registry or unusable for this traffic (issue #513; mihomo's match loop
-/// also `continue`s a target without UDP support on UDP flows).
+/// Log a skipped match: the rule matched but its target is absent from
+/// the registry (issue #513; mihomo's `continue` in the match loop).
 /// Keep the wording in sync with the IR engine's copy in
 /// `rule_ir::warn_missing_target`.
 fn warn_missing_target(adapter_name: &str, rule: &dyn Rule) {
     tracing::warn!(
-        "rule {} matched target '{adapter_name}' which is unavailable for \
-         this connection (absent from the registry, or no UDP support); \
-         skipping it",
+        "rule {} matched target '{adapter_name}' which is absent from the \
+         registry; skipping it",
+        rule.rule_type().as_str(),
+    );
+}
+
+/// Log a [`TargetCheck::Unusable`] verdict: the rule matched and the target
+/// exists, but it cannot carry this connection class — the match is still
+/// returned (the dial then fails loudly) instead of sliding to a later
+/// rule (issue #969). Keep the wording in sync with
+/// `rule_ir::warn_unusable_target`.
+fn warn_unusable_target(adapter_name: &str, rule: &dyn Rule) {
+    tracing::warn!(
+        "rule {} matched target '{adapter_name}' which cannot carry this \
+         connection class (e.g. no UDP support on a UDP flow); failing \
+         closed instead of sliding to a later rule",
         rule.rule_type().as_str(),
     );
 }
@@ -234,6 +276,12 @@ fn warn_missing_target(adapter_name: &str, rule: &dyn Rule) {
 /// Async counterpart of [`maybe_enrich_with_process`]: the platform socket
 /// scan runs on the blocking pool so a large `/proc` table cannot stall the
 /// Tokio worker the match executes on (issue #515).
+///
+/// Production dispatch must NOT use this — it bypasses the flow's
+/// `FlowLookup` memo and pays a scan per call. Routing goes through
+/// `TunnelInner::resolve_proxy_flow`, whose `find-process-mode` demand
+/// gate runs the same scan once per flow (issue #974); these helpers
+/// remain for tests.
 pub async fn maybe_enrich_with_process_async(metadata: &Metadata) -> Option<Metadata> {
     if !metadata.process.is_empty() {
         return None;
@@ -251,6 +299,10 @@ pub async fn maybe_enrich_with_process_async(metadata: &Metadata) -> Option<Meta
 /// callers MUST use [`maybe_enrich_with_process_async`]: the platform
 /// socket scan can walk a large `/proc` tree and would stall the Tokio
 /// worker this runs on (issue #515).
+///
+/// Like its async counterpart this bypasses the flow's `FlowLookup`
+/// memo — production dispatch belongs to `TunnelInner::resolve_proxy_flow`
+/// (issue #974).
 pub fn maybe_enrich_with_process(metadata: &Metadata) -> Option<Metadata> {
     if !metadata.process.is_empty() {
         return None;
@@ -339,6 +391,24 @@ mod tests {
             .expect("engine must return a match");
         assert_eq!(result.adapter_name, "Proxy");
         assert_eq!(result.rule_type.as_str(), "PROCESS-NAME");
+    }
+
+    #[test]
+    fn an_ipv4_client_of_a_dual_stack_listener_is_found() {
+        // A listener bound to `[::]` sees an IPv4 client as
+        // `::ffff:127.0.0.1`; the client's socket is an IPv4 one.
+        meow_common::disable_socket_table_cache();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = listener.local_addr().unwrap();
+        let std::net::IpAddr::V4(ip) = local.ip() else {
+            unreachable!("bound to an IPv4 address")
+        };
+        let mapped = SocketAddr::new(ip.to_ipv6_mapped().into(), local.port());
+        let enriched = maybe_enrich_with_process(&base_metadata(mapped));
+        assert_eq!(
+            enriched.map(|meta| meta.process.to_string()),
+            Some(current_process_name())
+        );
     }
 
     #[tokio::test]

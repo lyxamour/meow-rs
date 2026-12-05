@@ -109,6 +109,13 @@ pub struct TrustTunnelAdapter {
     client: Client,
     udp: bool,
     health: ProxyHealth,
+    /// `H3`'s hop to the server is datagram-shaped: an injected
+    /// `dialer-proxy` front takes the UDP-association path for it, while
+    /// H2 keeps the trait-default TCP hop.
+    hop_udp: bool,
+    /// The `client-fingerprint` resolved at parse (issue #974) — copied
+    /// before `tls` moves into the connector, for observational reads.
+    client_fingerprint: Option<String>,
 }
 impl TrustTunnelAdapter {
     #[allow(
@@ -125,15 +132,33 @@ impl TrustTunnelAdapter {
         transport: Transport,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Result<Self> {
+        let mut hop_udp = false;
+        let client_fingerprint = tls.fingerprint.clone();
         let connector = match transport {
             Transport::H2 => Self::h2_connector(server, port, tls, dialer)?,
             #[cfg(feature = "trusttunnel-h3")]
-            Transport::H3 => Arc::new(protocol::QuicConnector::new(
-                server,
-                port,
-                &tls,
-                options.timeout,
-            )?) as Arc<dyn protocol::Connector>,
+            Transport::H3 => {
+                hop_udp = true;
+                // A real `dialer-proxy` chain carries the QUIC endpoint's
+                // UDP transport through the front hop's UDP association —
+                // the WireGuard/hysteria2 `with_dialer` contract (issue
+                // #899 follow-up). Like those adapters there is no
+                // `supports_udp` gate here: the flag answers `false` for
+                // an unresolved group target, and a UDP-less front simply
+                // fails `dial_udp_conn` at dial, closed.
+                let connector = if dialer.is_proxy() {
+                    protocol::QuicConnector::with_dialer(
+                        server,
+                        port,
+                        &tls,
+                        options.timeout,
+                        dialer,
+                    )?
+                } else {
+                    protocol::QuicConnector::new(server, port, &tls, options.timeout)?
+                };
+                Arc::new(connector) as Arc<dyn protocol::Connector>
+            }
         };
         let client = Client::new(connector, options)?;
         Ok(Self {
@@ -146,6 +171,8 @@ impl TrustTunnelAdapter {
             client,
             udp,
             health: ProxyHealth::new(),
+            hop_udp,
+            client_fingerprint,
         })
     }
 
@@ -191,13 +218,36 @@ impl ProxyAdapter for TrustTunnelAdapter {
     fn support_udp(&self) -> bool {
         self.udp
     }
+    /// H3 carries every flow's hop to the server as a QUIC datagram — TCP
+    /// CONNECTs included — so an injected `dialer-proxy` front takes the
+    /// UDP association path for it (same whole-transport shape as
+    /// hysteria2). H2 keeps the trait default.
+    fn dialer_hop_network(&self, _flow: meow_common::Network) -> meow_common::Network {
+        if self.hop_udp {
+            meow_common::Network::Udp
+        } else {
+            meow_common::Network::Tcp
+        }
+    }
     fn health(&self) -> &ProxyHealth {
         &self.health
+    }
+    fn client_fingerprint(&self) -> Option<&str> {
+        self.client_fingerprint.as_deref()
     }
     fn reset_sessions(&self) {
         self.client.reset();
     }
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        // The destination travels as an h2 `:authority`, which the endpoint
+        // parses as a URI authority: `a@evil.com:443` would read as host
+        // `evil.com` while the rules matched `a@evil.com` (issue #734).
+        if !metadata.host.is_empty() && !meow_common::is_valid_host(&metadata.host) {
+            return Err(MeowError::Proxy(format!(
+                "TrustTunnel: destination host {:?} is not a hostname",
+                metadata.host
+            )));
+        }
         let stream = self
             .client
             .tcp(&metadata.remote_address().to_string())
