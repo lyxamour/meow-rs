@@ -159,12 +159,6 @@ impl Hy2Adapter {
         options: Hy2Options,
         dialer: Option<Arc<dyn crate::dialer::TcpDialer>>,
     ) -> std::result::Result<Self, String> {
-        if options.up_bps > 0 {
-            tracing::warn!(
-                "hysteria2 {}: `up` is ignored — meow runs BBRv2 (no Brutal in quiche)",
-                options.name
-            );
-        }
         let name = options.name.clone();
         let quic_connections = options
             .quic_connections
